@@ -1,0 +1,708 @@
+import os
+import math
+import tempfile
+import builtins
+import gerber
+from shapely.geometry import LineString, Point, Polygon, MultiPolygon, box
+from shapely.affinity import translate, rotate, scale
+from shapely.ops import polygonize, unary_union
+from data_model import BoardData
+
+_original_open = builtins.open
+def _patched_open(*args, **kwargs):
+    if len(args) >= 2 and args[1] == 'rU':
+        args_list = list(args)
+        args_list[1] = 'r'
+        args = tuple(args_list)
+    if kwargs.get('mode') == 'rU':
+        kwargs['mode'] = 'r'
+    return _original_open(*args, **kwargs)
+builtins.open = _patched_open
+
+def _make_obround_poly(cx, cy, w, h):
+    # ★ 丸み(楕円・長丸)をきれいに描画するため解像度を32に戻す
+    res = 32
+    if abs(w - h) < 1e-5:
+        return Point(cx, cy).buffer(w / 2.0, resolution=res)
+    elif w > h:
+        r = h / 2.0
+        p1 = Point(cx - w/2.0 + r, cy)
+        p2 = Point(cx + w/2.0 - r, cy)
+        return p1.buffer(r, resolution=res).union(p2.buffer(r, resolution=res)).convex_hull
+    else:
+        r = w / 2.0
+        p1 = Point(cx, cy - h/2.0 + r)
+        p2 = Point(cx, cy + h/2.0 - r)
+        return p1.buffer(r, resolution=res).union(p2.buffer(r, resolution=res)).convex_hull
+
+def parse_gerber_to_polygons(gerber_file):
+    if not gerber_file:
+        return Polygon()
+
+    raw_text = gerber_file.getvalue().decode('utf-8-sig', errors='ignore')
+    safe_text = raw_text.encode('ascii', errors='ignore').decode('ascii')
+    
+    cleaned_lines = []
+    for line in safe_text.splitlines():
+        if line.startswith('%') and 'AutoRouted' in line:
+            continue
+        cleaned_lines.append(line)
+    cleaned_data = '\n'.join(cleaned_lines)
+    
+    with tempfile.NamedTemporaryFile(delete=False, mode='w', encoding='ascii', suffix='.gbr') as tmp:
+        tmp.write(cleaned_data)
+        tmp_path = tmp.name
+
+    try:
+        cam = gerber.read(tmp_path)
+        base_poly = Polygon()
+        current_polarity = 'dark'
+        current_layer_polys = []
+
+        def flush_layer():
+            nonlocal base_poly, current_layer_polys, current_polarity
+            if not current_layer_polys: return
+            valid_polys = [p for p in current_layer_polys if p.is_valid and not p.is_empty]
+            if not valid_polys:
+                current_layer_polys = []
+                return
+            layer_union = unary_union(valid_polys)
+            if layer_union.is_valid and not layer_union.is_empty:
+                if current_polarity == 'clear':
+                    if not base_poly.is_empty:
+                        base_poly = base_poly.difference(layer_union)
+                else:
+                    base_poly = base_poly.union(layer_union)
+            current_layer_polys = []
+
+        is_inch = (cam.units == 'inch')
+        scale_val = 25.4 if is_inch else 1.0
+
+        for p in cam.primitives:
+            try:
+                polarity = getattr(p, 'level_polarity', current_polarity)
+                if polarity != current_polarity:
+                    flush_layer()
+                    current_polarity = polarity
+                    
+                p_type = type(p).__name__
+                prim_poly = None
+                
+                if p_type == 'Line':
+                    x1, y1 = p.start[0] * scale_val, p.start[1] * scale_val
+                    x2, y2 = p.end[0] * scale_val, p.end[1] * scale_val
+                    if hasattr(p, 'aperture') and hasattr(p.aperture, 'diameter'):
+                        r = (p.aperture.diameter * scale_val) / 2.0
+                        line_geom = LineString([(x1, y1), (x2, y2)])
+                        # ★ 修正: 丸ペン先(ラウンドキャップ)と高解像度に戻し、ギザギザを解消
+                        prim_poly = line_geom.buffer(r, cap_style=1, resolution=32)
+                        
+                elif p_type == 'Arc':
+                    cx, cy = p.center[0] * scale_val, p.center[1] * scale_val
+                    sx, sy = p.start[0] * scale_val, p.start[1] * scale_val
+                    ex, ey = p.end[0] * scale_val, p.end[1] * scale_val
+                    start_angle = math.atan2(sy - cy, sx - cx)
+                    end_angle = math.atan2(ey - cy, ex - cx)
+                    r_arc = math.hypot(sx - cx, sy - cy)
+                    if getattr(p, 'direction', '') == 'counterclockwise':
+                        if end_angle <= start_angle: end_angle += 2 * math.pi
+                    else:
+                        if start_angle <= end_angle: start_angle += 2 * math.pi
+                    sweep = end_angle - start_angle
+                    # ★ 修正: 円弧の分割数を大幅に増やして滑らかな曲線にする
+                    steps = max(32, int(abs(math.degrees(sweep)) / 2))
+                    pts = [(cx + r_arc * math.cos(start_angle + sweep * (i / steps)), 
+                            cy + r_arc * math.sin(start_angle + sweep * (i / steps))) for i in range(steps + 1)]
+                    if pts:
+                        line_geom = LineString(pts)
+                        if hasattr(p, 'aperture') and hasattr(p.aperture, 'diameter'):
+                            r_ap = (p.aperture.diameter * scale_val) / 2.0
+                            # ★ 修正: 丸ペン先と高解像度
+                            prim_poly = line_geom.buffer(r_ap, cap_style=1, resolution=32)
+                
+                elif p_type == 'Flash':
+                    x, y = p.position[0] * scale_val, p.position[1] * scale_val
+                    ap = p.aperture
+                    ap_type = type(ap).__name__
+                    
+                    if 'Circle' in ap_type and hasattr(ap, 'diameter'):
+                        d = ap.diameter * scale_val
+                        # ★ 解像度を32に戻す
+                        outer = Point(x, y).buffer(d / 2.0, resolution=32)
+                        if hasattr(ap, 'hole_diameter') and ap.hole_diameter > 0:
+                            inner = Point(x, y).buffer((ap.hole_diameter * scale_val) / 2.0, resolution=32)
+                            prim_poly = outer.difference(inner)
+                        else:
+                            prim_poly = outer
+                            
+                    elif 'Rectangle' in ap_type or 'Obround' in ap_type:
+                        if hasattr(ap, 'width') and hasattr(ap, 'height'):
+                            w, h = ap.width * scale_val, ap.height * scale_val
+                            if 'Obround' in ap_type:
+                                prim_poly = _make_obround_poly(cx=x, cy=y, w=w, h=h)
+                            else:
+                                poly = translate(box(-w/2.0, -h/2.0, w/2.0, h/2.0), xoff=x, yoff=y)
+                                if hasattr(ap, 'hole_diameter') and ap.hole_diameter > 0:
+                                    inner = Point(x, y).buffer((ap.hole_diameter * scale_val) / 2.0, resolution=32)
+                                    prim_poly = poly.difference(inner)
+                                else:
+                                    prim_poly = poly
+                                
+                    elif 'Thermal' in ap_type:
+                        out_d = getattr(ap, 'outer_diameter', getattr(ap, 'outer_dia', 0)) * scale_val
+                        in_d = getattr(ap, 'inner_diameter', getattr(ap, 'inner_dia', 0)) * scale_val
+                        gap = getattr(ap, 'gap', 0) * scale_val
+                        if out_d > 0:
+                            outer = Point(x, y).buffer(out_d / 2.0, resolution=32)
+                            thermal = outer.difference(Point(x, y).buffer(in_d / 2.0, resolution=32)) if in_d > 0 else outer
+                            if gap > 0:
+                                cross1 = translate(box(-out_d, -gap/2.0, out_d, gap/2.0), xoff=x, yoff=y)
+                                cross2 = translate(box(-gap/2.0, -out_d, gap/2.0, out_d), xoff=x, yoff=y)
+                                thermal = thermal.difference(cross1).difference(cross2)
+                            prim_poly = thermal
+
+                    elif 'ApertureMacro' in ap_type or 'MacroAperture' in ap_type:
+                        if hasattr(ap, 'primitives'):
+                            macro_poly = Polygon()
+                            for prim in ap.primitives:
+                                p_type_prim = type(prim).__name__
+                                p_poly = Polygon()
+                                if p_type_prim == 'Circle':
+                                    p_poly = Point(0, 0).buffer((prim.diameter * scale_val) / 2.0, resolution=32)
+                                elif p_type_prim in ('Rectangle', 'CenterLine'):
+                                    w, h = prim.width * scale_val, prim.height * scale_val
+                                    p_poly = box(-w/2.0, -h/2.0, w/2.0, h/2.0)
+                                    if hasattr(prim, 'rotation') and prim.rotation:
+                                        p_poly = rotate(p_poly, prim.rotation, origin=(0,0), use_radians=False)
+                                
+                                if p_poly.is_empty: continue
+                                exp = getattr(prim, 'exposure', 1)
+                                if str(exp) in ('1', 'on', 'True'):
+                                    macro_poly = macro_poly.union(p_poly) if not macro_poly.is_empty else p_poly
+                                else:
+                                    macro_poly = macro_poly.difference(p_poly)
+                            if not macro_poly.is_empty:
+                                prim_poly = translate(macro_poly, xoff=x, yoff=y)
+                                
+                elif p_type == 'Circle':
+                    if hasattr(p, 'diameter'):
+                        prim_poly = Point(p.position[0] * scale_val, p.position[1] * scale_val).buffer((p.diameter * scale_val) / 2.0, resolution=32)
+                elif p_type == 'Obround':
+                    x, y = p.position[0] * scale_val, p.position[1] * scale_val
+                    w, h = p.width * scale_val, p.height * scale_val
+                    prim_poly = _make_obround_poly(cx=x, cy=y, w=w, h=h)
+                elif p_type == 'Rectangle':
+                    x, y = p.position[0] * scale_val, p.position[1] * scale_val
+                    w, h = p.width * scale_val, p.height * scale_val
+                    prim_poly = translate(box(-w/2.0, -h/2.0, w/2.0, h/2.0), xoff=x, yoff=y)
+                elif p_type == 'Region':
+                    pts = [(pt[0] * scale_val, pt[1] * scale_val) for pt in getattr(p, 'points', [])]
+                    if len(pts) >= 3:
+                        prim_poly = Polygon(pts)
+
+                if prim_poly and not prim_poly.is_empty:
+                    current_layer_polys.append(prim_poly)
+                    
+            except Exception:
+                continue
+                
+        flush_layer()
+        return base_poly if not base_poly.is_empty else Polygon()
+
+    except Exception:
+        return Polygon()
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def _extract_dimension_items_from_asc(lines, multiplier):
+    in_lines_section = False
+    items = []
+    current_item = None
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('*LINES*'):
+            in_lines_section = True
+            continue
+        elif stripped.startswith('*') and not stripped.startswith('*REMARK*'):
+            in_lines_section = False
+            if current_item:
+                items.append(current_item)
+                current_item = None
+            continue
+
+        if not in_lines_section or stripped.startswith('*REMARK*') or not stripped:
+            continue
+
+        parts = stripped.split()
+        if len(parts) >= 4 and parts[1] == 'LINES':
+            if current_item:
+                items.append(current_item)
+            try:
+                x = float(parts[2]) * multiplier
+                y = float(parts[3]) * multiplier
+                current_item = {'name': parts[0], 'x': x, 'y': y, 'lines': []}
+            except ValueError:
+                current_item = None
+        elif current_item:
+            current_item['lines'].append(stripped)
+
+    if current_item:
+        items.append(current_item)
+
+    for item in items:
+        item['full_text'] = " ".join(item['lines'])
+
+    return items
+
+def parse_asc(asc_content, board):
+    if not asc_content:
+        return
+    board.asc_raw_text = asc_content
+    lines = asc_content.splitlines()
+    for line in lines[:10]:
+        if line.startswith('!PADS'):
+            upper_line = line.upper()
+            if 'BASIC' in upper_line: board.multiplier = 1 / 1500000.0
+            elif 'MILS' in upper_line: board.multiplier = 0.0254
+            elif 'INCHES' in upper_line: board.multiplier = 25.4
+            break
+
+    def to_mm(val): return float(val) * board.multiplier
+    def is_number(s):
+        try: float(s); return True
+        except ValueError: return False
+
+    all_dims = _extract_dimension_items_from_asc(lines, board.multiplier)
+    
+    board.vcut_dimension_items = [
+        item for item in all_dims
+        if any(k in item['full_text'].upper() for k in ['VCUT', 'V-CUT', 'V CUT'])
+        and not any(k in item['full_text'].upper() for k in ['TEST', 'PIN'])
+    ]
+
+    board.press_guide_dimension_items = [
+        item for item in all_dims
+        if any(k in item['full_text'].upper() for k in ['プレスガイド', 'MACHINING GUIDE HOLE', 'MACHINING GUIDE'])
+    ]
+
+    board.decal_pad_defs = {}
+    in_decal = False
+    current_decal = None
+    current_pad_pin = None
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('*PARTDECAL*'):
+            in_decal = True
+            continue
+        elif stripped.startswith('*') and not stripped.startswith('*REMARK*'):
+            in_decal = False
+            current_decal = None
+            current_pad_pin = None
+
+        if in_decal and stripped and not stripped.startswith('*REMARK*'):
+            parts = stripped.split()
+            if len(parts) >= 6 and parts[1] in ('M', 'I', 'U', 'MILS', 'INCH', 'INCHES'):
+                current_decal = parts[0]
+                board.decal_pad_defs[current_decal] = {
+                    'terminals': [], 'mask_pads': {}, 'copper_pads': {}, 'is_smd': True, 'th_pins': set()
+                }
+                current_pad_pin = None
+            elif current_decal:
+                if parts[0] == '0' and len(parts) >= 3:
+                    try:
+                        if float(parts[1]) > 0:
+                            board.decal_pad_defs[current_decal]['is_smd'] = False
+                            pin_key = current_pad_pin if current_pad_pin is not None else 0
+                            board.decal_pad_defs[current_decal]['th_pins'].add(pin_key)
+                    except ValueError:
+                        pass
+                elif stripped.startswith('T'):
+                    rest = stripped[1:].strip().split()
+                    if len(rest) >= 2 and is_number(rest[0]) and is_number(rest[1]):
+                        tx = to_mm(rest[0])
+                        ty = to_mm(rest[1])
+                        pin_num = int(rest[-1]) if is_number(rest[-1]) else len(board.decal_pad_defs[current_decal]['terminals']) + 1
+                        board.decal_pad_defs[current_decal]['terminals'].append({'tx': tx, 'ty': ty, 'pin': pin_num})
+
+                elif parts[0] == 'PAD' and len(parts) >= 2 and is_number(parts[1]):
+                    current_pad_pin = int(parts[1])
+
+                elif parts[0] in ('23', '24', '28', '-2'):
+                    if len(parts) >= 2 and is_number(parts[1]):
+                        size = to_mm(parts[1])
+                        length = size
+                        fin_ori = 0.0
+                        shape_str = 'R' # デフォルトを丸形(Round)とする
+
+                        # ★ 修正: ASCデータから正確な形状コード(S, RF, R, OFなど)を取得
+                        if len(parts) >= 3 and not is_number(parts[2]):
+                            shape_str = parts[2].upper()
+
+                        if len(parts) >= 5 and is_number(parts[4]) and float(parts[4]) > 0:
+                            length = to_mm(parts[4])
+                        if len(parts) >= 4 and is_number(parts[3]):
+                            fin_ori = float(parts[3])
+
+                        pad_dict = {
+                            'length': length, 'width': size,
+                            'w': size, 'h': length, 'ori': fin_ori, 'shape': shape_str
+                        }
+                        target_dict = board.decal_pad_defs[current_decal]['mask_pads'] if parts[0] in ('23', '24', '28') else board.decal_pad_defs[current_decal]['copper_pads']
+                        pin_key = current_pad_pin if current_pad_pin is not None else 0
+                        target_dict[pin_key] = pad_dict
+
+    in_ptype = in_part = in_text = False
+    in_attr_block = False
+    current_attr_ref = None
+
+    target_attr_keys = {
+        "MAKER": "MAKER",
+        '"PART CODE"': "PART CODE",
+        '"PART DESC"': "PART DESC",
+        '"PART NAME"': "PART NAME",
+        "REMARK": "REMARK",
+        "SIZE": "SIZE",
+        "VALUE": "Value"
+    }
+
+    current_part_data = None
+
+    for i, line in enumerate(lines):
+        line = line.strip()
+
+        if line.startswith('PART ') and len(line.split()) >= 2 and not line.startswith('*PART'):
+            current_attr_ref = line.split()[1]
+            if '{' in line:
+                in_attr_block = True
+            continue
+            
+        if current_attr_ref and line == '{' and not in_attr_block:
+            in_attr_block = True
+            continue
+
+        if current_attr_ref and in_attr_block:
+            if line.startswith('}'):
+                in_attr_block = False
+                current_attr_ref = None
+                continue
+                
+            upper_line = line.upper()
+            for k_upper, k_display in target_attr_keys.items():
+                if upper_line.startswith(k_upper):
+                    val_str = line[len(k_upper):].strip()
+                    if current_attr_ref not in board.components:
+                        board.components[current_attr_ref] = {'HasSilk': False, 'Attributes': {}}
+                    if 'Attributes' not in board.components[current_attr_ref]:
+                        board.components[current_attr_ref]['Attributes'] = {}
+                    board.components[current_attr_ref]['Attributes'][k_display] = val_str
+                    break
+            continue
+
+        if line.startswith('*PARTTYPE*'): in_ptype = True; in_part = in_text = False; continue
+        elif line.startswith('*PART*'): in_part = True; in_ptype = in_text = False; continue
+        elif line.startswith('*TEXT*'): in_text = True; in_ptype = in_part = False; continue
+        elif line.startswith('*') and not line.startswith('*REMARK*'): in_ptype = in_part = in_text = False; continue
+        if line.startswith('*REMARK*') or not line: continue
+
+        if in_ptype:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] != 'G' and not is_number(parts[0][0]):
+                board.parttype_decals[parts[0]] = parts[1].split(':')
+
+        elif in_part:
+            parts = line.split()
+            if len(parts) >= 5 and not line.startswith(('VALUE', 'Regular', 'T', 'PAD', '<')):
+                ref_des = parts[0]
+                ptype = parts[1]
+                px = to_mm(parts[2])
+                py = to_mm(parts[3])
+                pori = float(parts[4]) % 360.0
+
+                is_top = True
+                for p in parts[5:]:
+                    if p == 'M': is_top = False; break
+                    elif p == 'N': is_top = True; break
+
+                alt_idx = 0
+                if len(parts) > 7 and is_number(parts[7]):
+                    alt_idx = int(parts[7])
+
+                decal_name = ptype.split('@')[-1] if '@' in ptype else ptype
+                if decal_name in board.parttype_decals:
+                    d_list = board.parttype_decals[decal_name]
+                    decal_name = d_list[alt_idx] if alt_idx < len(d_list) else d_list[0]
+                
+                if ref_des not in board.components:
+                    board.components[ref_des] = {}
+                
+                board.components[ref_des].update({
+                    'RefDes': ref_des, 'PartType': ptype, 'Decal': decal_name,
+                    'X': px, 'Y': py, 'Ori': pori,
+                    'Layer': 'Top' if is_top else 'Bottom',
+                    'HasSilk': board.components[ref_des].get('HasSilk', False)
+                })
+
+                current_part_data = {
+                    'RefDes': ref_des, 'PartType': ptype, 'PartX': px, 'PartY': py,
+                    'PartOri': pori, 'IsTop': is_top
+                }
+
+            elif line.startswith('VALUE') and current_part_data and i + 2 < len(lines) and 'Ref.Des.' in lines[i+2]:
+                val_split = line.split()
+                idx = next((j for j, val in enumerate(val_split) if val in ('N', 'M') and j >= 4), -1)
+                if idx != -1:
+                    text_layer = val_split[idx - 3]
+                    part_is_top = current_part_data['IsTop']
+                    
+                    actual_layer = text_layer
+                    if text_layer == '26': actual_layer = '26' if part_is_top else '29'
+                    elif text_layer == '29': actual_layer = '29' if part_is_top else '26'
+
+                    if actual_layer in ('26', '29'):
+                        ref_key = current_part_data['RefDes']
+                        if ref_key in board.components:
+                            board.components[ref_key]['HasSilk'] = True
+
+                        val_x, val_y = to_mm(val_split[idx - 6]), to_mm(val_split[idx - 5])
+                        relative_ori = float(val_split[idx - 4])
+                        height_val = to_mm(val_split[idx - 2])
+                        line_width_val = to_mm(val_split[idx - 1])
+                        hjust = val_split[idx + 1] if len(val_split) > idx + 1 else 'LEFT'
+                        vjust = val_split[idx + 2] if len(val_split) > idx + 2 else 'DOWN'
+
+                        ptype_up = current_part_data['PartType'].upper()
+                        is_dip = ('DIP' in ptype_up) or ref_key.upper().startswith('BZ')
+                        comp_is_bottom = not part_is_top
+                        is_bottom_dip = comp_is_bottom and is_dip
+                        invert_coords = comp_is_bottom and not is_dip
+
+                        rel_ori = -relative_ori if invert_coords else relative_ori
+                        abs_ori = (current_part_data['PartOri'] + rel_ori) % 360
+                        rad = math.radians(current_part_data['PartOri'])
+
+                        if invert_coords:
+                            dx = -(val_x * math.cos(rad) - val_y * math.sin(rad))
+                            dy =   val_x * math.sin(rad) + val_y * math.cos(rad)
+                        else:
+                            dx =  val_x * math.cos(rad) - val_y * math.sin(rad)
+                            dy =  val_x * math.sin(rad) + val_y * math.cos(rad)
+
+                        abs_x = current_part_data['PartX'] + dx
+                        abs_y = current_part_data['PartY'] + dy
+
+                        board.silk_texts.append({
+                            'Type': 'RefDes', 'TextStr': ref_key, 'Layer': actual_layer,
+                            'X': round(abs_x, 3), 'Y': round(abs_y, 3), 'Ori': abs_ori,
+                            'Height': height_val, 'LineWidth': line_width_val,
+                            'HJust': hjust, 'VJust': vjust,
+                            'IsMirrored': (actual_layer == '29') and not is_dip,
+                            'IsBottomDIP': is_bottom_dip
+                        })
+
+        elif in_text:
+            parts = line.split()
+            if len(parts) >= 9 and parts[0].replace('.','',1).replace('-','',1).isdigit():
+                try:
+                    text_layer = parts[3]
+                    tx = to_mm(parts[0])
+                    ty = to_mm(parts[1])
+                    t_ori = float(parts[2]) % 360
+
+                    text_str = lines[i+2].strip() if i + 2 < len(lines) and not lines[i+2].startswith('*') else "Text"
+
+                    if text_layer in ('26', '29'):
+                        board.silk_texts.append({
+                            'Type': 'FreeText', 'TextStr': text_str, 'Layer': text_layer,
+                            'X': round(tx, 3), 'Y': round(ty, 3),
+                            'Ori': t_ori,
+                            'Height': to_mm(parts[4]),
+                            'LineWidth': to_mm(parts[5]),
+                            'HJust': parts[7] if len(parts) > 7 else 'LEFT',
+                            'VJust': parts[8] if len(parts) > 8 else 'DOWN',
+                            'IsMirrored': (parts[6] == 'M') if len(parts) > 6 else False,
+                            'IsBottomDIP': False
+                        })
+                except ValueError:
+                    pass
+
+    unplaced_keys = [k for k, v in board.components.items() if 'X' not in v]
+    for k in unplaced_keys:
+        del board.components[k]
+
+def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
+    raw_text = ol_file.getvalue().decode('utf-8-sig', errors='ignore')
+    safe_text = raw_text.encode('ascii', errors='ignore').decode('ascii')
+    
+    with tempfile.NamedTemporaryFile(delete=False, mode='w', encoding='ascii', suffix='.gbr') as tmp:
+        tmp.write(safe_text)
+        tmp_path = tmp.name
+
+    try:
+        cam = gerber.read(tmp_path)
+        lines, circles = [], []
+        x_coords, y_coords = [], []
+        
+        for p in cam.primitives:
+            p_type = type(p).__name__
+            if p_type in ['Line', 'Arc']:
+                x1, y1 = p.start
+                x2, y2 = p.end
+                if cam.units == 'inch':
+                    x1 *= 25.4; y1 *= 25.4; x2 *= 25.4; y2 *= 25.4
+                lines.append(LineString([(x1, y1), (x2, y2)]))
+                x_coords.extend([x1, x2])
+                y_coords.extend([y1, y2])
+            if p_type == 'Arc' and hasattr(p, 'radius') and hasattr(p, 'center'):
+                r, cx, cy = p.radius, p.center[0], p.center[1]
+                if cam.units == 'inch': r *= 25.4; cx *= 25.4; cy *= 25.4
+                circles.append((cx, cy, r))
+            elif p_type == 'Circle' and hasattr(p, 'diameter') and hasattr(p, 'position'):
+                r, cx, cy = p.diameter / 2.0, p.position[0], p.position[1]
+                if cam.units == 'inch': r *= 25.4; cx *= 25.4; cy *= 25.4
+                circles.append((cx, cy, r))
+                
+        if not lines or not x_coords or not y_coords:
+            return
+
+        raw_min_x, raw_max_x = min(x_coords), max(x_coords)
+        raw_min_y, raw_max_y = min(y_coords), max(y_coords)
+        board.width = raw_max_x - raw_min_x
+        board.height = raw_max_y - raw_min_y
+
+        board.outline_lines = [translate(line, xoff=board.offset_x, yoff=board.offset_y) for line in lines]
+        board.circles = [(cx + board.offset_x, cy + board.offset_y, r) for cx, cy, r in circles]
+        board.min_x = raw_min_x + board.offset_x
+        board.max_x = raw_max_x + board.offset_x
+        board.min_y = raw_min_y + board.offset_y
+        board.max_y = raw_max_y + board.offset_y
+
+        vert_lines_x = []
+        horiz_lines_y = []
+        for line in board.outline_lines:
+            x1, y1 = line.coords[0]
+            x2, y2 = line.coords[1]
+            length = math.hypot(x2 - x1, y2 - y1)
+            if length > 0.5:
+                if abs(x1 - x2) < 0.05:
+                    vert_lines_x.append((x1 + x2) / 2.0)
+                elif abs(y1 - y2) < 0.05:
+                    horiz_lines_y.append((y1 + y2) / 2.0)
+
+        v_cuts_found = []
+        h_cuts_found = []
+
+        if hasattr(board, 'vcut_dimension_items') and board.vcut_dimension_items:
+            for item in board.vcut_dimension_items:
+                ix, iy = item['x'], item['y']
+                near_v = [vx for vx in vert_lines_x if abs(vx - ix) <= 1.5]
+                near_h = [hy for hy in horiz_lines_y if abs(hy - iy) <= 1.5]
+
+                is_inner_x = (board.min_x + 5.0 < ix < board.max_x - 5.0)
+                is_inner_y = (board.min_y + 5.0 < iy < board.max_y - 5.0)
+
+                if near_v and (not near_h or (is_inner_x and not is_inner_y)):
+                    best_x = min(near_v, key=lambda vx: abs(vx - ix))
+                    v_cuts_found.append(round(best_x, 4))
+                elif near_h and (not near_v or (is_inner_y and not is_inner_x)):
+                    best_y = min(near_h, key=lambda hy: abs(hy - iy))
+                    h_cuts_found.append(round(best_y, 4))
+                elif is_inner_x and not is_inner_y:
+                    v_cuts_found.append(round(ix, 4))
+                elif is_inner_y and not is_inner_x:
+                    h_cuts_found.append(round(iy, 4))
+
+        v_cuts_found = sorted(list(set(v_cuts_found)))
+        h_cuts_found = sorted(list(set(h_cuts_found)))
+
+        if expected_vcut_v > 0 and len(v_cuts_found) == expected_vcut_v:
+            board.v_cuts = v_cuts_found
+        else:
+            board.v_cuts = [round(x, 4) for x in sorted(list(set(vert_lines_x))) if board.min_x + 5.0 < x < board.max_x - 5.0][:expected_vcut_v]
+
+        if expected_vcut_h > 0 and len(h_cuts_found) == expected_vcut_h:
+            board.h_cuts = h_cuts_found
+        else:
+            board.h_cuts = [round(y, 4) for y in sorted(list(set(horiz_lines_y))) if board.min_y + 5.0 < y < board.max_y - 5.0][:expected_vcut_h]
+
+        cut_lines = [LineString([(vx, board.min_y - 2), (vx, board.max_y + 2)]) for vx in board.v_cuts] + \
+                    [LineString([(board.min_x - 2, hy), (board.max_x + 2, hy)]) for hy in board.h_cuts]
+                    
+        polygons = list(polygonize(unary_union(board.outline_lines + cut_lines)))
+        valid_polys = [p for p in polygons if p.area > 0.5]
+        
+        expected_total_children = board.panels_x * board.panels_y
+        clusters = []
+        for poly in valid_polys:
+            matched = False
+            for c in clusters:
+                if abs(c['mean'] - poly.area) / c['mean'] < 0.05:
+                    c['polys'].append(poly)
+                    c['mean'] = sum(p.area for p in c['polys']) / len(c['polys'])
+                    matched = True; break
+            if not matched: clusters.append({'mean': poly.area, 'polys': [poly]})
+
+        candidates = [c for c in clusters if len(c['polys']) == expected_total_children]
+        if candidates:
+            child_cluster = max(candidates, key=lambda c: c['mean'])
+            board.child_polys = child_cluster['polys']
+            
+            waste_polys_raw, slit_polys_raw = [], []
+            for p in valid_polys:
+                if p in board.child_polys: continue
+                px1, py1, px2, py2 = p.bounds
+                if px1 <= board.min_x + 0.5 or px2 >= board.max_x - 0.5 or py1 <= board.min_y + 0.5 or py2 >= board.max_y - 0.5:
+                    waste_polys_raw.append(p)
+                else:
+                    slit_polys_raw.append(p)
+                    
+            if slit_polys_raw:
+                merged_slit = unary_union(slit_polys_raw)
+                board.slit_polys = [merged_slit] if merged_slit.geom_type == 'Polygon' else list(merged_slit.geoms)
+            if waste_polys_raw:
+                merged_waste = unary_union(waste_polys_raw)
+                board.waste_polys = [merged_waste] if merged_waste.geom_type == 'Polygon' else list(merged_waste.geoms)
+
+            centers, rel_centroids = [], []
+            for cp in board.child_polys:
+                px1, py1, px2, py2 = cp.bounds
+                cx, cy = (px1 + px2) / 2.0, (py1 + py2) / 2.0
+                centers.append((cx, cy))
+                rel_centroids.append((cp.centroid.x - cx, cp.centroid.y - cy))
+            board.child_centers = centers
+            board.child_rel_centroids = rel_centroids
+
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+def build_board_data(asc_file, outline_file, offset_x, offset_y, panels_x, panels_y, vcut_v, vcut_h, factory="秋田",
+                     top_silk_file=None, top_mask_file=None, bot_silk_file=None, bot_mask_file=None,
+                     top_pattern_file=None, bot_pattern_file=None, top_mm_file=None, bot_mm_file=None):
+    board = BoardData()
+    board.offset_x = offset_x
+    board.offset_y = offset_y
+    board.panels_x = panels_x
+    board.panels_y = panels_y
+    board.factory = factory
+
+    board.top_silk_file = top_silk_file
+    board.top_mask_file = top_mask_file
+    board.bot_silk_file = bot_silk_file
+    board.bot_mask_file = bot_mask_file
+    board.top_pattern_file = top_pattern_file
+    board.bot_pattern_file = bot_pattern_file
+    board.top_mm_file = top_mm_file
+    board.bot_mm_file = bot_mm_file
+
+    if asc_file:
+        asc_content = asc_file.getvalue().decode('cp932', errors='replace')
+        parse_asc(asc_content, board)
+        
+    if outline_file:
+        parse_outline(outline_file, board, vcut_v, vcut_h)
+        
+    return board

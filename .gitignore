@@ -1,0 +1,14 @@
+# Pythonキャッシュ
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 仮想環境
+.venv/
+venv/
+env/
+
+# Streamlit関連・OS隠しファイル
+.streamlit/
+.DS_Store
+Thumbs.db

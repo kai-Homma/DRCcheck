@@ -1,0 +1,739 @@
+import math
+import itertools
+import pandas as pd
+from shapely.geometry import Polygon, Point, LineString
+from shapely.affinity import rotate, translate
+from shapely.ops import unary_union
+
+def _fmt(name, status, summary, errors=None, error_pts=None, details_df=None):
+    """共通ルール結果フォーマット"""
+    return {
+        "name": name,
+        "status": status,
+        "summary": summary,
+        "errors": errors or [],
+        "error_pts": error_pts or [],
+        "details_df": details_df
+    }
+
+# ==========================================
+# 幾何・面付け展開 ヘルパー
+# ==========================================
+def _parse_asc_part_line(line, multiplier):
+    parts = line.split()
+    if len(parts) < 4 or line.startswith(('VALUE', 'Regular', 'T', 'PAD', 'NONE', 'CIRCLE', 'OPEN', 'CLOSED', 'COPCLS')):
+        return None
+    def is_num(s):
+        try: float(s); return True
+        except ValueError: return False
+
+    if len(parts) >= 7 and is_num(parts[2]) and is_num(parts[3]) and is_num(parts[4]):
+        ref, ptype = parts[0], parts[1]
+        x = float(parts[2]) * multiplier
+        y = float(parts[3]) * multiplier
+        ori = float(parts[4]) % 360.0
+        is_top = (parts[6] == 'N') if len(parts) > 6 else True
+        alt_idx = int(parts[7]) if len(parts) > 7 and is_num(parts[7]) else 0
+        return (ref, ptype, x, y, ori, is_top, alt_idx)
+    elif len(parts) >= 6 and is_num(parts[1]) and is_num(parts[2]) and is_num(parts[3]):
+        ref = f"NoRef_{parts[0]}_{parts[1]}_{parts[2]}"
+        ptype = parts[0]
+        x = float(parts[1]) * multiplier
+        y = float(parts[2]) * multiplier
+        ori = float(parts[3]) % 360.0
+        is_top = (parts[5] == 'N') if len(parts) > 5 else True
+        alt_idx = int(parts[6]) if len(parts) > 6 and is_num(parts[6]) else 0
+        return (ref, ptype, x, y, ori, is_top, alt_idx)
+    return None
+
+def _get_linestrings(geom):
+    if geom.is_empty: return []
+    if geom.geom_type == 'LineString': return [geom]
+    if geom.geom_type == 'MultiLineString': return list(geom.geoms)
+    if geom.geom_type == 'GeometryCollection':
+        lines = []
+        for g in geom.geoms:
+            if g.geom_type == 'LineString': lines.append(g)
+            elif g.geom_type == 'MultiLineString': lines.extend(list(g.geoms))
+        return lines
+    return []
+
+def _check_orthogonal_violation(poly, line, threshold):
+    coords = list(line.coords)
+    if len(coords) < 2: return None
+    p1, p2 = coords[0], coords[-1]
+    minx, miny, maxx, maxy = poly.bounds
+
+    if abs(p1[0] - p2[0]) < 0.01:
+        vx = p1[0]
+        y1, y2 = sorted([p1[1], p2[1]])
+        if maxy >= y1 and miny <= y2:
+            dx = vx - maxx if maxx < vx else (minx - vx if minx > vx else 0.0)
+            if dx < threshold: return dx
+    elif abs(p1[1] - p2[1]) < 0.01:
+        hy = p1[1]
+        x1, x2 = sorted([p1[0], p2[0]])
+        if maxx >= x1 and minx <= x2:
+            dy = hy - maxy if maxy < hy else (miny - hy if miny > hy else 0.0)
+            if dy < threshold: return dy
+    return None
+
+def _build_placement_context(board):
+    """ASCおよび外形データから面付け展開された部品形状・各種幾何を構築"""
+    if hasattr(board, '_placement_context'):
+        return board._placement_context
+
+    multiplier = board.multiplier
+    lines = board.asc_raw_text.splitlines() if board.asc_raw_text else []
+
+    def to_mm(v): return float(v) * multiplier
+    def is_num(s):
+        try: float(s); return True
+        except ValueError: return False
+
+    parttype_decals = {}
+    in_ptype = False
+    for line in lines:
+        line = line.strip()
+        if line.startswith('*PARTTYPE*'): in_ptype = True; continue
+        elif line.startswith('*') and not line.startswith('*REMARK*'): in_ptype = False
+        if in_ptype and line and not line.startswith('*REMARK*'):
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] != 'G' and not is_num(parts[0][0]):
+                parttype_decals[parts[0]] = parts[1].split(':')
+
+    decals_bboxes = {}
+    smd_decals = set()
+    decal_terminals = {}
+    decal_dims = {}
+    current_decal = None
+    current_coords = []
+    reading_layer1 = False
+    pts_to_read = 0
+    terminals = 0
+    in_decal = False
+
+    for line in lines:
+        line = line.strip()
+        if line.startswith('*PARTDECAL*'): in_decal = True; continue
+        elif line.startswith('*') and not line.startswith('*REMARK*'): in_decal = False
+
+        if in_decal and line and not line.startswith('*REMARK*'):
+            parts = line.split()
+            if len(parts) >= 6 and parts[1] in ('M', 'I', 'U', 'MILS', 'INCH', 'INCHES') and is_num(parts[2]):
+                if current_decal and current_coords:
+                    xs = [p[0] for p in current_coords]; ys = [p[1] for p in current_coords]
+                    if max(xs) > min(xs) and max(ys) > min(ys):
+                        decals_bboxes[current_decal] = Polygon([(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))])
+                        decal_dims[current_decal] = (max(xs) - min(xs), max(ys) - min(ys))
+                current_decal = parts[0]
+                smd_decals.add(current_decal)
+                try: terminals = int(parts[5])
+                except ValueError: terminals = 0
+                decal_terminals[current_decal] = terminals
+                current_coords = []
+                reading_layer1 = False
+            else:
+                if current_decal:
+                    if parts[0] == '0' and len(parts) >= 3:
+                        try:
+                            if float(parts[1]) > 0 and current_decal in smd_decals:
+                                smd_decals.remove(current_decal)
+                        except ValueError: pass
+
+                    if parts[0] in ('CLOSED', 'OPEN', 'CIRCLE'):
+                        if len(parts) >= 5 and parts[4] == '1':
+                            reading_layer1 = True
+                            try: pts_to_read = int(parts[1])
+                            except ValueError: pts_to_read = 0
+                        else:
+                            reading_layer1 = False
+                            pts_to_read = 0
+                    elif reading_layer1 and pts_to_read > 0:
+                        if len(parts) >= 2 and is_num(parts[0]) and is_num(parts[1]):
+                            current_coords.append((to_mm(parts[0]), to_mm(parts[1])))
+                            pts_to_read -= 1
+                        if pts_to_read <= 0:
+                            reading_layer1 = False
+
+    if current_decal and current_coords:
+        xs = [p[0] for p in current_coords]; ys = [p[1] for p in current_coords]
+        if max(xs) > min(xs) and max(ys) > min(ys):
+            decals_bboxes[current_decal] = Polygon([(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))])
+            decal_dims[current_decal] = (max(xs) - min(xs), max(ys) - min(ys))
+
+    placed_parts_top = {}
+    placed_parts_bot = {}
+    raw_parts_list = []
+    in_part = False
+
+    for line in lines:
+        line = line.strip()
+        if line.startswith('*PART*'): in_part = True; continue
+        elif line.startswith('*') and not line.startswith('*REMARK*'): in_part = False
+
+        if in_part and line and not line.startswith('*REMARK*'):
+            parsed = _parse_asc_part_line(line, multiplier)
+            if parsed:
+                ref_des, ptype_name, px, py, ori, is_top, alt_idx = parsed
+                raw_parts_list.append(parsed)
+
+                category = ptype_name.split('@')[0] if '@' in ptype_name else ptype_name
+                if '@' in ptype_name:
+                    d_name = ptype_name.split('@')[1]
+                else:
+                    if ptype_name in parttype_decals:
+                        d_list = parttype_decals[ptype_name]
+                        d_name = d_list[alt_idx] if alt_idx < len(d_list) else d_list[0]
+                    else:
+                        d_name = ptype_name
+
+                if d_name and d_name in decals_bboxes:
+                    poly = decals_bboxes[d_name]
+                    poly_r = rotate(poly, ori, origin=(0, 0), use_radians=False)
+                    poly_placed = translate(poly_r, xoff=px, yoff=py)
+                    is_smd = (d_name in smd_decals)
+                    p_data = {'poly': poly_placed, 'category': category, 'decal': d_name, 'is_smd': is_smd, 'x': px, 'y': py, 'ori': ori}
+                    if is_top: placed_parts_top[ref_des] = p_data
+                    else: placed_parts_bot[ref_des] = p_data
+
+    def panelize(parts_dict):
+        if not board.child_polys: return parts_dict
+        panelized = {}
+        for ref, data in parts_dict.items():
+            poly = data['poly']
+            is_on_waste = any(wp.distance(poly) < 1.0 for wp in board.waste_polys)
+            if is_on_waste:
+                panelized[ref] = data
+            else:
+                base_poly = min(board.child_polys, key=lambda cp: cp.distance(poly), default=None)
+                if base_poly:
+                    bcx, bcy = base_poly.centroid.x, base_poly.centroid.y
+                    for i, target_poly in enumerate(board.child_polys):
+                        tcx, tcy = target_poly.centroid.x, target_poly.centroid.y
+                        new_poly = translate(poly, xoff=(tcx - bcx), yoff=(tcy - bcy))
+                        new_data = data.copy()
+                        new_data['poly'] = new_poly
+                        panelized[f"{ref}_{i+1}"] = new_data
+                else:
+                    panelized[ref] = data
+        return panelized
+
+    panelized_top = panelize(placed_parts_top)
+    panelized_bot = panelize(placed_parts_bot)
+
+    all_polys = board.child_polys + board.waste_polys + board.slit_polys
+    entire_panel = unary_union(all_polys) if all_polys else None
+    merged_slits = unary_union(board.slit_polys).buffer(0.01) if board.slit_polys else None
+
+    processed_infinite_vcuts = []
+    processed_real_v_cuts = []
+    processed_real_h_cuts = []
+
+    if entire_panel:
+        min_x, min_y, max_x, max_y = entire_panel.bounds
+        raw_inf = [LineString([(vx, min_y - 10), (vx, max_y + 10)]) for vx in board.v_cuts] + \
+                  [LineString([(min_x - 10, hy), (max_x + 10, hy)]) for hy in board.h_cuts]
+
+        raw_real_v, raw_real_h = [], []
+        tol = 0.1
+        for cp in board.child_polys:
+            coords = list(cp.exterior.coords)
+            for i in range(len(coords) - 1):
+                p1, p2 = coords[i], coords[i+1]
+                line = LineString([p1, p2])
+                if abs(p1[0] - p2[0]) < tol:
+                    if any(abs(p1[0] - vx) < tol for vx in board.v_cuts): raw_real_v.append(line)
+                elif abs(p1[1] - p2[1]) < tol:
+                    if any(abs(p1[1] - hy) < tol for hy in board.h_cuts): raw_real_h.append(line)
+
+        for line in raw_inf:
+            diff = line.difference(merged_slits) if merged_slits else line
+            processed_infinite_vcuts.extend(_get_linestrings(diff))
+        for line in raw_real_v:
+            diff = line.difference(merged_slits) if merged_slits else line
+            processed_real_v_cuts.extend(_get_linestrings(diff))
+        for line in raw_real_h:
+            diff = line.difference(merged_slits) if merged_slits else line
+            processed_real_h_cuts.extend(_get_linestrings(diff))
+
+    ctx = {
+        'raw_parts': raw_parts_list,
+        'parttype_decals': parttype_decals,
+        'smd_decals': smd_decals,
+        'decal_terminals': decal_terminals,
+        'decal_dims': decal_dims,
+        'placed_parts_top': placed_parts_top,  # ← 追加
+        'placed_parts_bot': placed_parts_bot,  # ← 追加
+        'panelized_top': panelized_top,
+        'panelized_bot': panelized_bot,
+        'entire_panel': entire_panel,
+        'processed_infinite_vcuts': processed_infinite_vcuts,
+        'processed_real_v_cuts': processed_real_v_cuts,
+        'processed_real_h_cuts': processed_real_h_cuts
+    }
+    board._placement_context = ctx
+    return ctx
+
+# ==========================================
+# 1. プレスガイド 配置＆寸法線指示チェック
+# ==========================================
+def check_press_guide(board):
+    name = "1. プレスガイド (PG) 配置＆寸法線指示チェック"
+    ctx = _build_placement_context(board)
+    all_polys = board.child_polys + board.waste_polys + board.slit_polys
+    if not board.child_polys or not all_polys or not ctx['entire_panel']:
+        return _fmt(name, "SKIP", "外形ポリゴンデータが存在しないためスキップしました。")
+
+    min_x, min_y, max_x, max_y = ctx['entire_panel'].bounds
+    cx, cy = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
+
+    pg_coords = [(p[2], p[3]) for p in ctx['raw_parts'] if p[1] == 'PG']
+    uniq_pg = []
+    for c in pg_coords:
+        if not any(math.hypot(c[0]-u[0], c[1]-u[1]) < 0.1 for u in uniq_pg):
+            uniq_pg.append(c)
+
+    if not uniq_pg:
+        return _fmt(name, "FAIL", "プレスガイド (PG) がASCファイル内に見つかりません。", ["PGフットプリント未検出"])
+
+    virtual_pgs = []
+    for px, py in uniq_pg:
+        pt = Point(px, py)
+        if any(wp.distance(pt) < 1.0 for wp in board.waste_polys):
+            if not any(math.hypot(px-vx, py-vy) < 0.1 for vx, vy in virtual_pgs):
+                virtual_pgs.append((px, py))
+        else:
+            closest = min(board.child_polys, key=lambda cp: cp.distance(pt), default=None)
+            if closest:
+                rel_x = px - closest.centroid.x; rel_y = py - closest.centroid.y
+                for cp in board.child_polys:
+                    nx, ny = cp.centroid.x + rel_x, cp.centroid.y + rel_y
+                    if not any(math.hypot(nx-vx, ny-vy) < 0.1 for vx, vy in virtual_pgs):
+                        virtual_pgs.append((nx, ny))
+
+    valid_pgs = [p for p in virtual_pgs if 4.0 <= min(p[0]-min_x, max_x-p[0]) <= 50.0 and 4.0 <= min(p[1]-min_y, max_y-p[1]) <= 50.0]
+
+    found = False
+    for p1, p2 in itertools.combinations(valid_pgs, 2):
+        is_diag = (p1[0]-cx)*(p2[0]-cx) <= 0.1 and (p1[1]-cy)*(p2[1]-cy) <= 0.1
+        is_sym = abs((p1[0]+p2[0])/2.0 - cx) < 1.0 and abs((p1[1]+p2[1])/2.0 - cy) < 1.0
+        if is_diag and not is_sym:
+            found = True
+            break
+
+    if not found:
+        return _fmt(name, "FAIL", "規定の配置ルールを満たす2個のガイドの組み合わせが見つかりません", ["四隅対角かつ非点対称の配置ペアなし"])
+
+    # ★ 寸法線 (Layer 25等) の「プレスガイド」明記チェック
+    pg_dims = getattr(board, 'press_guide_dimension_items', [])
+    if not pg_dims:
+        return _fmt(name, "FAIL", "プレスガイド部品は正しく配置されていますが、寸法線注記に「プレスガイド」または「Machining guide hole」の明記がありません。", ["寸法線注記未検出"])
+    elif len(pg_dims) < 2:
+        return _fmt(name, "FAIL", f"寸法線のプレスガイド指示注記が {len(pg_dims)} 箇所しかありません (規定: 2箇所)", [f"寸法線注記数不足: {len(pg_dims)}/2"])
+
+    dim_locs = ", ".join(f"(X={d['x']:.2f}, Y={d['y']:.2f})" for d in pg_dims)
+    return _fmt(name, "PASS", f"規定 (端から4〜50mm、対角、非点対称) を満たす2個のガイドが配置され、寸法線指示（計{len(pg_dims)}箇所: {dim_locs}）も確認しました。")
+
+# ==========================================
+# 2. メタルマスク認識マーク (RCGMARK) 配置チェック (生パーツから直接抽出・展開)
+# ==========================================
+def check_rcgmark(board):
+    name = "2. メタルマスク認識マーク (RCGMARK) 配置チェック"
+    ctx = _build_placement_context(board)
+    all_polys = board.child_polys + board.waste_polys + board.slit_polys
+    if not board.child_polys or not all_polys or not ctx['entire_panel']:
+        return _fmt(name, "SKIP", "外形ポリゴンデータが存在しないためスキップしました。")
+
+    min_x, min_y, max_x, max_y = ctx['entire_panel'].bounds
+    cx, cy = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
+
+    # 1. 生のパーツリストから直接 RCGMARK と SMD部品を判定
+    top_smd_count = 0
+    bot_smd_count = 0
+    marks_top = []
+    marks_bot = []
+
+    for p in ctx['raw_parts']:
+        ref_des, ptype_name, px, py, _, is_top, alt_idx = p
+        d_name = ptype_name.split('@')[1] if '@' in ptype_name else (
+            ctx['parttype_decals'].get(ptype_name, [ptype_name])[alt_idx] 
+            if ptype_name in ctx['parttype_decals'] and alt_idx < len(ctx['parttype_decals'][ptype_name]) 
+            else ptype_name
+        )
+
+        if ptype_name.startswith('RCGMARK'):
+            if is_top: marks_top.append((px, py, d_name))
+            else: marks_bot.append((px, py, d_name))
+        else:
+            if d_name in ctx['smd_decals']:
+                if is_top: top_smd_count += 1
+                else: bot_smd_count += 1
+
+    if top_smd_count == 0 and bot_smd_count == 0:
+        return _fmt(name, "SKIP", "表面実装部品 (SMD) が検出されなかったためスキップしました。")
+
+    def filter_unique(marks):
+        uniq = []
+        for c in marks:
+            if not any(math.hypot(c[0]-u[0], c[1]-u[1]) < 0.1 for u in uniq):
+                uniq.append(c)
+        return uniq
+
+    uniq_top = filter_unique(marks_top)
+    uniq_bot = filter_unique(marks_bot)
+
+    errors = []
+    error_pts = []
+
+    def verify_layer_marks(base_marks, layer_name):
+        if not base_marks:
+            errors.append(f"【{layer_name}面】認識マーク (RCGMARK) が見つかりません")
+            return
+
+        # 仮想面付け展開
+        virtual_marks = []
+        for px, py, d_name in base_marks:
+            pt = Point(px, py)
+            if any(wp.distance(pt) < 1.0 for wp in board.waste_polys):
+                if not any(math.hypot(px-vx, py-vy) < 0.1 for vx, vy, _ in virtual_marks):
+                    virtual_marks.append((px, py, d_name))
+            else:
+                closest = min(board.child_polys, key=lambda cp: cp.distance(pt), default=None)
+                if closest:
+                    bcx, bcy = closest.centroid.x, closest.centroid.y
+                    rel_x, rel_y = px - bcx, py - bcy
+                    for cp in board.child_polys:
+                        nx, ny = cp.centroid.x + rel_x, cp.centroid.y + rel_y
+                        if not any(math.hypot(nx-vx, ny-vy) < 0.1 for vx, vy, _ in virtual_marks):
+                            virtual_marks.append((nx, ny, d_name))
+
+        # ① シート全体のマーク検証 (上下端から7mm以上内側、対角非点対称)
+        valid_marks = [m for m in virtual_marks if (m[1] - min_y) >= 7.0 and (max_y - m[1]) >= 7.0]
+        found_sheet_pair = False
+        used_decals = []
+
+        for p1, p2 in itertools.combinations(valid_marks, 2):
+            x1, y1, d1 = p1
+            x2, y2, d2 = p2
+            is_diag = (x1 - cx) * (x2 - cx) <= 0.1 and (y1 - cy) * (y2 - cy) <= 0.1
+            mx = (x1 + x2) / 2.0
+            my = (y1 + y2) / 2.0
+            is_sym = abs(mx - cx) < 0.1 and abs(my - cy) < 0.1
+
+            if is_diag and not is_sym:
+                found_sheet_pair = True
+                used_decals = [d1, d2]
+                break
+
+        if not found_sheet_pair:
+            errors.append(f"【{layer_name}面】シート全体: 上下7mm以上内側かつ対角非点対称なマークペアが見つかりません")
+            error_pts.extend([(m[0], m[1]) for m in virtual_marks])
+        else:
+            if set(used_decals) != {'RCGMARK1'}:
+                decal_str = " / ".join(sorted(set(used_decals)))
+                errors.append(f"【{layer_name}面】フットプリントエラー: 規定の RCGMARK1 ではなく {decal_str} が使用されています")
+
+        # ② 各子片のマーク検証 (子片内に対角非点対称ペアが存在するか)
+        for idx, cp in enumerate(board.child_polys):
+            c_minx, c_miny, c_maxx, c_maxy = cp.bounds
+            ccx = (c_minx + c_maxx) / 2.0
+            ccy = (c_miny + c_maxy) / 2.0
+
+            c_marks = [m for m in virtual_marks if cp.distance(Point(m[0], m[1])) < 1.0]
+            found_child_pair = False
+            for p1, p2 in itertools.combinations(c_marks, 2):
+                x1, y1, _ = p1
+                x2, y2, _ = p2
+                is_diag = (x1 - ccx) * (x2 - ccx) <= 0.1 and (y1 - ccy) * (y2 - ccy) <= 0.1
+                mx = (x1 + x2) / 2.0
+                my = (y1 + y2) / 2.0
+                is_sym = abs(mx - ccx) < 0.1 and abs(my - ccy) < 0.1
+                if is_diag and not is_sym:
+                    found_child_pair = True
+                    break
+
+            if not found_child_pair:
+                errors.append(f"【{layer_name}面】子基板 {idx + 1}: 子片内の対角非点対称マークペアが不足しています")
+                error_pts.append((ccx, ccy))
+
+    if top_smd_count > 0:
+        verify_layer_marks(uniq_top, "Top")
+    if bot_smd_count > 0:
+        verify_layer_marks(uniq_bot, "Bottom")
+
+    if errors:
+        return _fmt(name, "FAIL", f"認識マーク配置違反が {len(errors)} 件あります", errors, error_pts)
+    return _fmt(name, "PASS", "全実装面・全子基板において、規定 (RCGMARK1、上下7mm以上、対角非対称) をクリアしています")
+
+# ==========================================
+# 3. Vカットテスト部品 (TEST-VCUT) 配置チェック
+# ==========================================
+def check_vcut_test_components(board):
+    name = "3. Vカットテスト部品 (TEST-VCUT) 配置チェック"
+    if not board.v_cuts and not board.h_cuts:
+        return _fmt(name, "SKIP", "Vカット線が検出されていないためスキップしました。")
+
+    ctx = _build_placement_context(board)
+    has_smd_top = any(d.get('is_smd') and not d['category'].startswith(('RCGMARK', 'TEST-VCUT')) for d in ctx['panelized_top'].values())
+    has_smd_bot = any(d.get('is_smd') and not d['category'].startswith(('RCGMARK', 'TEST-VCUT')) for d in ctx['panelized_bot'].values())
+
+    v_parts_top = [p for p in ctx['raw_parts'] if p[1] == 'TEST-VCUT' and p[5]]
+    v_parts_bot = [p for p in ctx['raw_parts'] if p[1] == 'TEST-VCUT' and not p[5]]
+
+    def verify_layer(parts, layer_name):
+        errs = []
+        for i, vx in enumerate(board.v_cuts):
+            m = [c for c in parts if abs(c[2] - vx) < 1.0]
+            if not m: errs.append(f"【{layer_name}面】縦Vカット {i+1} (X={vx:.1f}mm) 上に TEST-VCUT が配置されていません")
+            for c in m:
+                if not (abs(c[4] - 0) <= 0.1 or abs(c[4] - 180) <= 0.1 or abs(c[4] - 360) <= 0.1):
+                    errs.append(f"【{layer_name}面】縦Vカット上の {c[0]} の角度が {c[4]:.1f}度 です (規定: 0 または 180度)")
+        for i, hy in enumerate(board.h_cuts):
+            m = [c for c in parts if abs(c[3] - hy) < 1.0]
+            if not m: errs.append(f"【{layer_name}面】横Vカット {i+1} (Y={hy:.1f}mm) 上に TEST-VCUT が配置されていません")
+            for c in m:
+                if not (abs(c[4] - 90) <= 0.1 or abs(c[4] - 270) <= 0.1):
+                    errs.append(f"【{layer_name}面】横Vカット上の {c[0]} の角度が {c[4]:.1f}度 です (規定: 90 または 270度)")
+        return errs
+
+    if not has_smd_top and not has_smd_bot:
+        return _fmt(name, "SKIP", "両面ともSMD部品が存在しないためスキップしました。")
+
+    errors = []
+    if has_smd_top and has_smd_bot:
+        err_t = verify_layer(v_parts_top, "Top")
+        err_b = verify_layer(v_parts_bot, "Bottom")
+        if err_t and err_b:
+            errors.append("両面SMD実装基板ですが、Top面・Bottom面のどちらにも完全なTEST-VCUT配置がありません")
+            errors.extend(err_t); errors.extend(err_b)
+    else:
+        if has_smd_top: errors.extend(verify_layer(v_parts_top, "Top"))
+        if has_smd_bot: errors.extend(verify_layer(v_parts_bot, "Bottom"))
+
+    if errors:
+        return _fmt(name, "FAIL", f"TEST-VCUT配置ルール違反が {len(errors)} 件あります", errors)
+    return _fmt(name, "PASS", "SMD部品実装面のVカット線に対し、規定角度で正確に配置されています")
+
+# ==========================================
+# 4. テストポイント (TEST) 配置・間隔チェック
+# ==========================================
+def check_test_points(board):
+    name = "4. テストポイント (TEST) 配置・間隔チェック"
+    ctx = _build_placement_context(board)
+    tps = [p for p in ctx['raw_parts'] if (p[1].split('@')[0] if '@' in p[1] else p[1]) == 'TEST']
+    if not tps:
+        return _fmt(name, "SKIP", "パート名 'TEST' のテストランドが検出されませんでした。")
+
+    top_count = sum(1 for p in tps if p[5])
+    bot_count = sum(1 for p in tps if not p[5])
+
+    errors = []
+    if top_count > 0 and bot_count > 0:
+        errors.append(f"テストランドが両面 (Top:{top_count}個, Bottom:{bot_count}個) に分散しています (片面集約が規定)")
+
+    dist_errors = []
+    error_pts = []
+    for p1, p2 in itertools.combinations(tps, 2):
+        dist = math.hypot(p1[2] - p2[2], p1[3] - p2[3])
+        if dist < 2.5 - 0.0001:
+            refs = sorted([p1[0], p2[0]])
+            dist_errors.append(f"{refs[0]} - {refs[1]}: 間隔 {dist:.3f}mm (規定: 2.5mm以上)")
+            error_pts.extend([(p1[2], p1[3]), (p2[2], p2[3])])
+
+    errors.extend(list(set(dist_errors)))
+
+    if errors:
+        return _fmt(name, "FAIL", f"テストポイント違反が {len(errors)} 件あります", errors, error_pts)
+    return _fmt(name, "PASS", f"{len(tps)} 個のテストランドが片面に集約され、すべて2.5mm以上の間隔を確保しています")
+
+# ==========================================
+# 5. 小型2パッド部品の実装方向チェック
+# ==========================================
+def check_2pad_orientation(board):
+    name = "5. 小型2パッド部品 (長辺2.1mm以下) 実装方向チェック"
+    ctx = _build_placement_context(board)
+
+    errors = []
+    error_pts = []
+
+    for p in ctx['raw_parts']:
+        ref, ptype, x, y, ori, is_top, alt_idx = p
+        d_name = ptype.split('@')[1] if '@' in ptype else (
+            ctx['parttype_decals'].get(ptype, [ptype])[alt_idx] 
+            if ptype in ctx['parttype_decals'] and alt_idx < len(ctx['parttype_decals'][ptype]) 
+            else ptype
+        )
+
+        if ctx['decal_terminals'].get(d_name) == 2 and d_name in ctx['decal_dims']:
+            w, h = ctx['decal_dims'][d_name]
+            span_x, span_y = (h, w) if (85.0 < ori < 95.0 or 265.0 < ori < 275.0) else (w, h)
+            long_side = max(span_x, span_y)
+
+            if 0.0 < long_side <= 2.1 and span_x > span_y + 0.05:
+                errors.append(f"{ref} ({d_name}, 長辺:{long_side:.2f}mm): 横向き(X軸方向)で配置されています (縦向き規定)")
+                error_pts.append((x, y))
+
+    if errors:
+        return _fmt(name, "FAIL", f"横向きの小型2パッド部品が {len(errors)} 件検出されました", errors, error_pts)
+    return _fmt(name, "PASS", "長辺2.1mm以下の2端子部品はすべて縦向き (Y軸方向) に正しく配置されています")
+
+# ==========================================
+# 6. 部品配置座標 グリッドチェック
+# ==========================================
+def check_coordinate_grid(board, grid_size=0.05):
+    name = f"6. 部品配置グリッド ({grid_size}mm単位) チェック"
+    ctx = _build_placement_context(board)
+
+    errors = []
+    error_pts = []
+    tol = 0.001
+
+    for p in ctx['raw_parts']:
+        ref, _, x, y, _, _, _ = p
+        nx = round(x / grid_size) * grid_size
+        ny = round(y / grid_size) * grid_size
+        if abs(x - nx) > tol or abs(y - ny) > tol:
+            errors.append(f"{ref}: 座標 (X:{x:.4f}, Y:{y:.4f}) が {grid_size}mm グリッドから外れています")
+            error_pts.append((x, y))
+
+    if errors:
+        return _fmt(name, "FAIL", f"グリッド外れの部品が {len(errors)} 件あります", errors, error_pts)
+    return _fmt(name, "PASS", f"すべての部品が {grid_size}mm 単位の座標に正しく配置されています")
+
+# ==========================================
+# 7. シート端離隔 (5mm) ＆ SMD禁止エリアチェック
+# ==========================================
+def check_panel_edge_and_keepout(board):
+    name = "7. シート端離隔 (5mm) ＆ SMD禁止エリアチェック"
+    ctx = _build_placement_context(board)
+    if not ctx['entire_panel']:
+        return _fmt(name, "SKIP", "外形パネルデータが存在しないためスキップしました。")
+
+    min_x, min_y, max_x, max_y = ctx['entire_panel'].bounds
+    bl_keepout = Polygon([(min_x, min_y), (min_x + 10.0, min_y), (min_x + 10.0, min_y + 8.0), (min_x, min_y + 8.0)])
+    br_keepout = Polygon([(max_x - 8.0, min_y), (max_x, min_y), (max_x, min_y + 8.0), (max_x - 8.0, min_y + 8.0)])
+
+    errors = []
+    error_pts = []
+
+    for layer, p_dict in [('Top', ctx['panelized_top']), ('Bottom', ctx['panelized_bot'])]:
+        for ref, data in p_dict.items():
+            poly = data['poly']
+            p_minx, p_miny, p_maxx, p_maxy = poly.bounds
+
+            dist_b = p_miny - min_y
+            dist_t = max_y - p_maxy
+            if dist_b < 5.0 or dist_t < 5.0:
+                errors.append(f"【{layer}面】{ref.split('_')[0]}: シート端からの距離が不足しています (下端:{dist_b:.2f}mm, 上端:{dist_t:.2f}mm / 規定5mm以上)")
+                error_pts.append((poly.centroid.x, poly.centroid.y))
+
+            if data.get('is_smd'):
+                if poly.intersects(bl_keepout):
+                    errors.append(f"【{layer}面】{ref.split('_')[0]}: 左下SMD禁止エリア (10x8mm) に干渉しています")
+                    error_pts.append((poly.centroid.x, poly.centroid.y))
+                if poly.intersects(br_keepout):
+                    errors.append(f"【{layer}面】{ref.split('_')[0]}: 右下SMD禁止エリア (8x8mm) に干渉しています")
+                    error_pts.append((poly.centroid.x, poly.centroid.y))
+
+    errors = list(set(errors))
+    if errors:
+        return _fmt(name, "FAIL", f"シート端・禁止エリア違反が {len(errors)} 件あります", errors, error_pts)
+    return _fmt(name, "PASS", "全部品がシート上下端から5mm以上離れており、左右下のSMD禁止エリアも侵入していません")
+
+# ==========================================
+# 8. Vカット・部品離隔チェック
+# ==========================================
+def check_vcut_component_clearance(board):
+    name = "8. Vカット・部品離隔チェック"
+    ctx = _build_placement_context(board)
+    if not board.v_cuts and not board.h_cuts:
+        return _fmt(name, "SKIP", "Vカット線が存在しないためスキップしました。")
+
+    errors = []
+    error_pts = []
+
+    for layer, p_dict in [('Top', ctx['panelized_top']), ('Bottom', ctx['panelized_bot'])]:
+        for ref, data in p_dict.items():
+            poly = data['poly']
+            cat = data['category']
+            base_ref = ref.split('_')[0]
+
+            for v_line in ctx['processed_infinite_vcuts']:
+                d = _check_orthogonal_violation(poly, v_line, 1.5)
+                if d is not None:
+                    errors.append(f"【{layer}面】{base_ref}: Vカット線からの直交離隔が {d:.2f}mm です (規定: 1.5mm以上)")
+                    error_pts.append((poly.centroid.x, poly.centroid.y))
+
+            if cat.startswith(('RES', 'CAP')):
+                is_cap = cat.startswith('CAP')
+                for v_line in ctx['processed_real_v_cuts']:
+                    d = _check_orthogonal_violation(poly, v_line, 5.0)
+                    if d is not None:
+                        errors.append(f"【{layer}面】{base_ref} ({cat}): 縦Vカットエッジからの直交離隔が {d:.2f}mm です (規定: 5.0mm以上)")
+                        error_pts.append((poly.centroid.x, poly.centroid.y))
+
+                req_h = 10.0 if is_cap else 5.0
+                for h_line in ctx['processed_real_h_cuts']:
+                    d = _check_orthogonal_violation(poly, h_line, req_h)
+                    if d is not None:
+                        errors.append(f"【{layer}面】{base_ref} ({cat}): 横Vカットエッジからの直交離隔が {d:.2f}mm です (規定: {req_h:.1f}mm以上)")
+                        error_pts.append((poly.centroid.x, poly.centroid.y))
+
+    errors = list(set(errors))
+    if errors:
+        return _fmt(name, "FAIL", f"Vカット離隔違反が {len(errors)} 件あります", errors, error_pts)
+    return _fmt(name, "PASS", "すべての部品がVカット線から1.5mm以上 (RES/CAPは規定距離以上) 離れています")
+
+# ==========================================
+# 9. 部品間クリアランスチェック
+# ==========================================
+def check_inter_component_clearance(board, min_clearance=0.5):
+    name = "9. 部品間クリアランスチェック"
+    ctx = _build_placement_context(board)
+
+    def is_shield_pair(pA, pB):
+        a, b = pA.split('_')[0].strip(), pB.split('_')[0].strip()
+        return (a + 'S' == b) or (b + 'S' == a)
+
+    errors = []
+    error_pts = []
+
+    for layer, p_dict in [('Top', ctx['panelized_top']), ('Bottom', ctx['panelized_bot'])]:
+        for partA, partB in itertools.combinations(p_dict.keys(), 2):
+            polyA = p_dict[partA]['poly']
+            polyB = p_dict[partB]['poly']
+            req = 0.3 if is_shield_pair(partA, partB) else min_clearance
+
+            minx_a, miny_a, maxx_a, maxy_a = polyA.bounds
+            minx_b, miny_b, maxx_b, maxy_b = polyB.bounds
+            if (maxx_a + req < minx_b or maxx_b + req < minx_a or maxy_a + req < miny_b or maxy_b + req < miny_a):
+                continue
+
+            dist = polyA.distance(polyB)
+            if dist < req - 0.0001:
+                pair = sorted([partA.split('_')[0], partB.split('_')[0]])
+                errors.append(f"【{layer}面】{pair[0]} - {pair[1]}: クリアランス {dist:.3f}mm (規定: {req:.1f}mm以上)")
+                error_pts.append((polyA.centroid.x, polyA.centroid.y))
+
+    errors = list(set(errors))
+    if errors:
+        return _fmt(name, "FAIL", f"部品間クリアランス違反が {len(errors)} 件あります", errors, error_pts)
+    return _fmt(name, "PASS", f"すべての部品が規定距離 (通常{min_clearance}mm / シールド間0.3mm) 以上を確保しています")
+
+# ==========================================
+# 一括オーケストレーター
+# ==========================================
+def run_all_placement_rules(board):
+    """配置検査の全9ルールを一括実行し、共通フォーマットのリストで返す"""
+    return [
+        check_press_guide(board),
+        check_rcgmark(board),
+        check_vcut_test_components(board),
+        check_test_points(board),
+        check_2pad_orientation(board),
+        check_coordinate_grid(board),
+        check_panel_edge_and_keepout(board),
+        check_vcut_component_clearance(board),
+        check_inter_component_clearance(board)
+    ]
