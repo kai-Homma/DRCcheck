@@ -196,8 +196,19 @@ def display_outline_results(results_list, board):
             ))
             color_idx += 1
 
-    fig.update_layout(xaxis_title="X (mm)", yaxis_title="Y (mm)", yaxis=dict(scaleanchor="x", scaleratio=1), plot_bgcolor='black', paper_bgcolor='black', font=dict(color='white'), height=850, margin=dict(l=0, r=0, t=40, b=0))
-    st.plotly_chart(fig, use_container_width=True)
+    fig.update_layout(
+        xaxis_title="X (mm)", yaxis_title="Y (mm)",
+        yaxis=dict(scaleanchor="x", scaleratio=1),
+        plot_bgcolor='black', paper_bgcolor='black',
+        font=dict(color='white'), height=850,
+        margin=dict(l=0, r=0, t=40, b=0),
+        dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
+    )
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+    )
 
 
 def display_placement_results(results_list, board):
@@ -230,14 +241,66 @@ def display_placement_results(results_list, board):
         add_multi_poly_trace(fig, bot_polys, 'rgba(30, 144, 255, 0.4)', 'Bottom Layer Parts', 'rgba(30, 144, 255, 0.8)')
 
         all_error_pts = []
+        coord_msgs = defaultdict(list)
         for r in results_list:
-            if r.get('error_pts'):
-                all_error_pts.extend(r['error_pts'])
-        if all_error_pts:
-            fig.add_trace(go.Scatter(x=[p[0] for p in all_error_pts], y=[p[1] for p in all_error_pts], mode='markers', marker=dict(color='gold', size=11, symbol='x', line=dict(width=2, color='gold')), name='Placement Violation', hoverinfo='x+y'))
+            pts = r.get('error_pts', [])
+            if not pts:
+                continue
+            r_name = r.get('name', '配置違反')
+            pt_texts = r.get('error_pt_texts')
+            errs = r.get('errors', [])
 
-        fig.update_layout(title="Panelized Component Map", xaxis_title="X (mm)", yaxis_title="Y (mm)", yaxis=dict(scaleanchor="x", scaleratio=1), plot_bgcolor='black', paper_bgcolor='black', font=dict(color='white'), height=850, margin=dict(l=0, r=0, t=40, b=0))
-        st.plotly_chart(fig, use_container_width=True)
+            for idx, pt in enumerate(pts):
+                if pt_texts and idx < len(pt_texts):
+                    msg = pt_texts[idx]
+                elif len(pts) == len(errs):
+                    msg = errs[idx]
+                elif errs:
+                    msg = errs[0]
+                else:
+                    msg = r.get('summary', r_name)
+
+                key = (round(pt[0], 2), round(pt[1], 2))
+                entry = f"<b>[{r_name}]</b><br>{msg}"
+                if entry not in coord_msgs[key]:
+                    coord_msgs[key].append(entry)
+
+        if coord_msgs:
+            err_xs, err_ys, hover_texts = [], [], []
+            for (ex, ey), msgs in coord_msgs.items():
+                err_xs.append(ex)
+                err_ys.append(ey)
+                hover_texts.append(
+                    "<br>".join(msgs) + f"<br><span style='color:#ccc'>(X={ex:.2f}, Y={ey:.2f})</span>"
+                )
+
+            fig.add_trace(go.Scatter(
+                x=err_xs, y=err_ys, mode='markers',
+                marker=dict(color='gold', size=11, symbol='x', line=dict(width=2, color='gold')),
+                name='Placement Violation',
+                hoverinfo='text',
+                hovertext=hover_texts
+            ))
+            
+        # for r in results_list:
+        #     if r.get('error_pts'):
+        #         all_error_pts.extend(r['error_pts'])
+        # if all_error_pts:
+        #     fig.add_trace(go.Scatter(x=[p[0] for p in all_error_pts], y=[p[1] for p in all_error_pts], mode='markers', marker=dict(color='gold', size=11, symbol='x', line=dict(width=2, color='gold')), name='Placement Violation', hoverinfo='x+y'))
+
+        fig.update_layout(
+            xaxis_title="X (mm)", yaxis_title="Y (mm)",
+            yaxis=dict(scaleanchor="x", scaleratio=1),
+            plot_bgcolor='black', paper_bgcolor='black',
+            font=dict(color='white'), height=850,
+            margin=dict(l=0, r=0, t=40, b=0),
+            dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
+        )
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+        )
 
 
 def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
@@ -372,8 +435,19 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
     if pair_err_pts:
         fig.add_trace(go.Scatter(x=[p[0] for p in pair_err_pts], y=[p[1] for p in pair_err_pts], mode='markers', marker=dict(color='magenta', size=14, symbol='square-open', line=dict(width=3, color='magenta')), name='C**/C**S シルク囲み不足', hoverinfo='x+y'))
 
-    fig.update_layout(title=f"{side} Layer Interference (Gerber OCR Master)", xaxis_title="X (mm)", yaxis_title="Y (mm)", yaxis=dict(scaleanchor="x", scaleratio=1), plot_bgcolor='black', paper_bgcolor='black', font=dict(color='white'), height=800, margin=dict(l=0, r=0, t=40, b=0))
-    st.plotly_chart(fig, use_container_width=True)
+    fig.update_layout(
+        xaxis_title="X (mm)", yaxis_title="Y (mm)",
+        yaxis=dict(scaleanchor="x", scaleratio=1),
+        plot_bgcolor='black', paper_bgcolor='black',
+        font=dict(color='white'), height=850,
+        margin=dict(l=0, r=0, t=40, b=0),
+        dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
+    )
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+    )
 
 
 def display_silk_results(results_list, board):
@@ -506,8 +580,20 @@ def display_mask_results(results_list, board):
                 name='メタルマスクエラー', hoverinfo='text', hovertext=err_texts
             ))
 
-        fig.update_layout(title=f"{side} Layer Resist vs Paste Map (Panelized)", xaxis_title="X (mm)", yaxis_title="Y (mm)", yaxis=dict(scaleanchor="x", scaleratio=1), plot_bgcolor='black', paper_bgcolor='black', font=dict(color='white'), height=800, margin=dict(l=0, r=0, t=40, b=0))
-        st.plotly_chart(fig, use_container_width=True)
+        fig.update_layout(
+            xaxis_title="X (mm)", yaxis_title="Y (mm)",
+            yaxis=dict(scaleanchor="x", scaleratio=1),
+            plot_bgcolor='black', paper_bgcolor='black',
+            font=dict(color='white'), height=850,
+            margin=dict(l=0, r=0, t=40, b=0),
+            dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
+        )
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+        )
+        
 
     st.subheader("レジスト開口 ＆ メタルマスク照合ビューワー")
 
@@ -584,11 +670,16 @@ def display_pattern_results(results_list, board):
                 ))
 
             fig.update_layout(
-                title=f"{side} Pattern Map & Error Viewer",
                 xaxis_title="X (mm)", yaxis_title="Y (mm)",
                 yaxis=dict(scaleanchor="x", scaleratio=1),
                 plot_bgcolor='black', paper_bgcolor='black',
-                font=dict(color='white'), height=800,
-                margin=dict(l=0, r=0, t=30, b=0)
+                font=dict(color='white'), height=850,
+                margin=dict(l=0, r=0, t=40, b=0),
+                dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
             )
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(
+                fig,
+                use_container_width=True,
+                config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+            )
+            

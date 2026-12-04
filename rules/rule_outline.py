@@ -336,5 +336,5 @@ def run_all_outline_rules(board):
         check_sheet_corner_chamfer(board),
         check_acute_angles(board),
         check_slit_width(board),
-        check_outline_interpolation(board) # ★ここに追加
+        check_outline_interpolation(board) 
     ]

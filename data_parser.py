@@ -20,7 +20,6 @@ def _patched_open(*args, **kwargs):
 builtins.open = _patched_open
 
 def _make_obround_poly(cx, cy, w, h):
-    # ★ 丸み(楕円・長丸)をきれいに描画するため解像度を32に戻す
     res = 32
     if abs(w - h) < 1e-5:
         return Point(cx, cy).buffer(w / 2.0, resolution=res)
@@ -94,7 +93,6 @@ def parse_gerber_to_polygons(gerber_file):
                     if hasattr(p, 'aperture') and hasattr(p.aperture, 'diameter'):
                         r = (p.aperture.diameter * scale_val) / 2.0
                         line_geom = LineString([(x1, y1), (x2, y2)])
-                        # ★ 修正: 丸ペン先(ラウンドキャップ)と高解像度に戻し、ギザギザを解消
                         prim_poly = line_geom.buffer(r, cap_style=1, resolution=32)
                         
                 elif p_type == 'Arc':
@@ -109,7 +107,6 @@ def parse_gerber_to_polygons(gerber_file):
                     else:
                         if start_angle <= end_angle: start_angle += 2 * math.pi
                     sweep = end_angle - start_angle
-                    # ★ 修正: 円弧の分割数を大幅に増やして滑らかな曲線にする
                     steps = max(32, int(abs(math.degrees(sweep)) / 2))
                     pts = [(cx + r_arc * math.cos(start_angle + sweep * (i / steps)), 
                             cy + r_arc * math.sin(start_angle + sweep * (i / steps))) for i in range(steps + 1)]
@@ -117,7 +114,6 @@ def parse_gerber_to_polygons(gerber_file):
                         line_geom = LineString(pts)
                         if hasattr(p, 'aperture') and hasattr(p.aperture, 'diameter'):
                             r_ap = (p.aperture.diameter * scale_val) / 2.0
-                            # ★ 修正: 丸ペン先と高解像度
                             prim_poly = line_geom.buffer(r_ap, cap_style=1, resolution=32)
                 
                 elif p_type == 'Flash':
@@ -127,7 +123,6 @@ def parse_gerber_to_polygons(gerber_file):
                     
                     if 'Circle' in ap_type and hasattr(ap, 'diameter'):
                         d = ap.diameter * scale_val
-                        # ★ 解像度を32に戻す
                         outer = Point(x, y).buffer(d / 2.0, resolution=32)
                         if hasattr(ap, 'hole_diameter') and ap.hole_diameter > 0:
                             inner = Point(x, y).buffer((ap.hole_diameter * scale_val) / 2.0, resolution=32)
@@ -299,8 +294,6 @@ def parse_asc(asc_content, board):
             in_decal = True
             continue
         elif stripped.startswith('*') and not stripped.startswith('*REMARK*'):
-            # ★真の原因の修正：シルク文字の「*」単体をセクション終了と誤認しないようにする
-            # PADSのセクションヘッダー（*PART* など）は必ず * で終わり、長さが2より大きい
             first_word = stripped.split()[0]
             if first_word.endswith('*') and len(first_word) > 2:
                 in_decal = False
@@ -329,20 +322,9 @@ def parse_asc(asc_content, board):
                         except ValueError:
                             pass
 
-                # PAD宣言の検知
                 elif parts[0] == 'PAD' and len(parts) >= 2 and is_number(parts[1]):
                     current_pad_pin = int(parts[1])
-                # # ★ 真のドリル穴(DIP)判定：Layer 0（全層）のパッドサイズが 0 より大きいかで判定する
-                # if parts[0] == '0' and len(parts) >= 2:
-                #     try:
-                #         if float(parts[1]) > 0:
-                #             board.decal_pad_defs[current_decal]['is_smd'] = False
-                #             pin_key = current_pad_pin if current_pad_pin is not None else 0
-                #             board.decal_pad_defs[current_decal]['th_pins'].add(pin_key)
-                #     except ValueError:
-                #         pass
                 
-                # ターミナル座標の取得
                 if stripped.startswith('T') and len(stripped) > 1 and stripped[1] in ' 0123456789-.':
                     t_parts = stripped[1:].strip().split()
                     if len(t_parts) >= 2 and is_number(t_parts[0]) and is_number(t_parts[1]):
@@ -357,7 +339,6 @@ def parse_asc(asc_content, board):
                 elif parts[0] == 'PAD' and len(parts) >= 2 and is_number(parts[1]):
                     current_pad_pin = int(parts[1])
 
-                # current_pad_pin が有効な場合のみ寸法をパースする
                 elif current_pad_pin is not None and parts[0] in ('0', '1', '2', '3', '4', '21', '23', '24', '28', '-1', '-2'):
                     if len(parts) >= 2 and is_number(parts[1]):
                         size = to_mm(parts[1])
@@ -371,21 +352,17 @@ def parse_asc(asc_content, board):
                         if len(parts) >= 4 and is_number(parts[3]):
                             fin_ori = float(parts[3])
 
-                        # ★ 修正: 角丸(Corner Radius)の値が存在する位置を確実に特定して取得
                         cr_val = 0.0
                         if len(parts) >= 7 and is_number(parts[6]):
                             cr_val = float(parts[6])
-                        elif len(parts) == 6 and is_number(parts[5]):  # Offset等が省略された場合
+                        elif len(parts) == 6 and is_number(parts[5]):
                             cr_val = float(parts[5])
-                        elif len(parts) == 4 and is_number(parts[3]):  # Length等も省略された場合
+                        elif len(parts) == 4 and is_number(parts[3]):
                             cr_val = float(parts[3])
 
-                        # ★ 最大の修正: 以前漏れていた 'RF' (Rectangular Finger) を対象に追加！
-                        # 角丸が設定されている R, S, RF はすべて「長丸(OF)」に書き換える
                         if cr_val > 0 and shape_str in ('R', 'S', 'RF'):
                             shape_str = 'OF'
                         
-                        # 特殊な表記('RC': Rounded Corner や 'O': Oval)の場合も長丸として統一する
                         if shape_str in ('RC', 'O'):
                             shape_str = 'OF'
 
@@ -451,33 +428,41 @@ def parse_asc(asc_content, board):
         if line.startswith('*PARTTYPE*'): in_ptype = True; in_part = in_text = False; continue
         elif line.startswith('*PART*'): in_part = True; in_ptype = in_text = False; continue
         elif line.startswith('*TEXT*'): in_text = True; in_ptype = in_part = False; continue
-        elif line.startswith('*') and not line.startswith('*REMARK*'): in_ptype = in_part = in_text = False; continue
+        elif line.startswith('*') and not line.startswith('*REMARK*'):
+            first_word = line.split()[0]
+            if first_word.endswith('*') and len(first_word) > 2:
+                in_ptype = in_part = in_text = False
+                continue
         if line.startswith('*REMARK*') or not line: continue
 
         if in_ptype:
             parts = line.split()
-            if len(parts) >= 2 and parts[0] != 'G' and not is_number(parts[0][0]):
+            # 数字始まりのPartType(10X2_RL7816G, 3P-FILTER等)を弾かないよう、ピン定義行('.'を含む)のみ除外
+            if len(parts) >= 2 and parts[0] not in ('G', 'S') and '.' not in parts[0]:
                 board.parttype_decals[parts[0]] = parts[1].split(':')
 
         elif in_part:
             parts = line.split()
-            if len(parts) >= 5 and not line.startswith(('VALUE', 'Regular', 'T', 'PAD', '<')):
+            # 'T' 始まりの部品 (TP1, TL4, TXD等) を弾かないよう 'T' を除外リストから削除し、座標・角度が数値かで判定
+            if (len(parts) >= 5
+                and not line.startswith(('VALUE', 'Regular', '<'))
+                and is_number(parts[2]) and is_number(parts[3]) and is_number(parts[4])):
                 ref_des = parts[0]
                 ptype = parts[1]
                 px = to_mm(parts[2])
                 py = to_mm(parts[3])
                 pori = float(parts[4]) % 360.0
 
-                is_top = True
-                for p in parts[5:]:
-                    if p == 'M': is_top = False; break
-                    elif p in ('N', 'U', 'T'): is_top = True; break
-
-                alt_idx = 0
-                for p in parts[5:]:
-                    if p.isdigit():
-                        alt_idx = int(p)
-                        break
+                # PADS *PART* 仕様: parts[5]=GLUE(G/U), parts[6]=MIRROR(N=Top / M=Bottom), parts[7]=ALT
+                if len(parts) >= 7 and parts[6] in ('N', 'M'):
+                    is_top = (parts[6] != 'M')
+                    alt_idx = int(parts[7]) if (len(parts) > 7 and parts[7].isdigit()) else 0
+                else:
+                    is_top = True
+                    for p in parts[5:]:
+                        if p == 'M': is_top = False; break
+                        elif p == 'N': is_top = True; break
+                    alt_idx = next((int(p) for p in parts[5:] if p.isdigit()), 0)
 
                 decal_name = ptype.split('@')[-1] if '@' in ptype else ptype
                 if decal_name in board.parttype_decals:
@@ -628,64 +613,91 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
         board.min_y = raw_min_y + board.offset_y
         board.max_y = raw_max_y + board.offset_y
 
-        vert_lines_x = []
-        horiz_lines_y = []
+        # 1. 垂直線・水平線を「座標」と「長さ」のペアで収集
+        vert_segs = []   # [(x, length), ...]
+        horiz_segs = []  # [(y, length), ...]
         for line in board.outline_lines:
             x1, y1 = line.coords[0]
             x2, y2 = line.coords[1]
             length = math.hypot(x2 - x1, y2 - y1)
             if length > 0.5:
                 if abs(x1 - x2) < 0.05:
-                    vert_lines_x.append((x1 + x2) / 2.0)
+                    vert_segs.append(((x1 + x2) / 2.0, length))
                 elif abs(y1 - y2) < 0.05:
-                    horiz_lines_y.append((y1 + y2) / 2.0)
+                    horiz_segs.append(((y1 + y2) / 2.0, length))
 
+        # 2. 近接座標(0.1mm以内)をクラスタリングし、同一直線上の合計長さを集計
+        def _cluster_lines(segs, min_bound, max_bound, margin=5.0, tol=0.1):
+            inner = [(pos, ln) for pos, ln in segs if (min_bound + margin) < pos < (max_bound - margin)]
+            inner.sort(key=lambda item: item[0])
+            clusters = []  # [{'pos': float, 'total_len': float, 'items': [(pos, ln)]}]
+            for pos, ln in inner:
+                if clusters and abs(pos - clusters[-1]['pos']) <= tol:
+                    c = clusters[-1]
+                    c['items'].append((pos, ln))
+                    c['total_len'] += ln
+                    c['pos'] = sum(p * l for p, l in c['items']) / c['total_len']
+                else:
+                    clusters.append({'pos': pos, 'total_len': ln, 'items': [(pos, ln)]})
+            return clusters
+
+        def _finalize_cuts(found_list, clusters, expected_cnt):
+            if expected_cnt <= 0:
+                return []
+            result = list(found_list)
+            if len(result) < expected_cnt:
+                ranked = sorted(clusters, key=lambda c: c['total_len'], reverse=True)
+                for c in ranked:
+                    if len(result) >= expected_cnt:
+                        break
+                    if not any(abs(c['pos'] - existing) <= 0.5 for existing in result):
+                        result.append(round(c['pos'], 4))
+            return sorted(result[:expected_cnt])
+
+        v_clusters = _cluster_lines(vert_segs, board.min_x, board.max_x)
+        h_clusters = _cluster_lines(horiz_segs, board.min_y, board.max_y)
+
+        # 3. 寸法線 (vcut_dimension_items) からの優先抽出
         v_cuts_found = []
         h_cuts_found = []
 
         if hasattr(board, 'vcut_dimension_items') and board.vcut_dimension_items:
             for item in board.vcut_dimension_items:
                 ix, iy = item['x'], item['y']
-                near_v = [vx for vx in vert_lines_x if abs(vx - ix) <= 1.5]
-                near_h = [hy for hy in horiz_lines_y if abs(hy - iy) <= 1.5]
+                near_v = [c for c in v_clusters if abs(c['pos'] - ix) <= 1.5]
+                near_h = [c for c in h_clusters if abs(c['pos'] - iy) <= 1.5]
 
                 is_inner_x = (board.min_x + 5.0 < ix < board.max_x - 5.0)
                 is_inner_y = (board.min_y + 5.0 < iy < board.max_y - 5.0)
 
                 if near_v and (not near_h or (is_inner_x and not is_inner_y)):
-                    best_x = min(near_v, key=lambda vx: abs(vx - ix))
-                    v_cuts_found.append(round(best_x, 4))
+                    best_c = min(near_v, key=lambda c: abs(c['pos'] - ix))
+                    if not any(abs(best_c['pos'] - vx) <= 0.1 for vx in v_cuts_found):
+                        v_cuts_found.append(round(best_c['pos'], 4))
                 elif near_h and (not near_v or (is_inner_y and not is_inner_x)):
-                    best_y = min(near_h, key=lambda hy: abs(hy - iy))
-                    h_cuts_found.append(round(best_y, 4))
+                    best_c = min(near_h, key=lambda c: abs(c['pos'] - iy))
+                    if not any(abs(best_c['pos'] - hy) <= 0.1 for hy in h_cuts_found):
+                        h_cuts_found.append(round(best_c['pos'], 4))
                 elif is_inner_x and not is_inner_y:
-                    v_cuts_found.append(round(ix, 4))
+                    if not any(abs(ix - vx) <= 0.1 for vx in v_cuts_found):
+                        v_cuts_found.append(round(ix, 4))
                 elif is_inner_y and not is_inner_x:
-                    h_cuts_found.append(round(iy, 4))
+                    if not any(abs(iy - hy) <= 0.1 for hy in h_cuts_found):
+                        h_cuts_found.append(round(iy, 4))
 
-        v_cuts_found = sorted(list(set(v_cuts_found)))
-        h_cuts_found = sorted(list(set(h_cuts_found)))
+        # 仮確定（寸法線優先 ＋ 不足分は合計長さ上位で仮補完）
+        board.v_cuts = _finalize_cuts(v_cuts_found, v_clusters, expected_vcut_v)
+        board.h_cuts = _finalize_cuts(h_cuts_found, h_clusters, expected_vcut_h)
 
-        if expected_vcut_v > 0 and len(v_cuts_found) == expected_vcut_v:
-            board.v_cuts = v_cuts_found
-        else:
-            board.v_cuts = [round(x, 4) for x in sorted(list(set(vert_lines_x))) if board.min_x + 5.0 < x < board.max_x - 5.0][:expected_vcut_v]
-
-        if expected_vcut_h > 0 and len(h_cuts_found) == expected_vcut_h:
-            board.h_cuts = h_cuts_found
-        else:
-            board.h_cuts = [round(y, 4) for y in sorted(list(set(horiz_lines_y))) if board.min_y + 5.0 < y < board.max_y - 5.0][:expected_vcut_h]
-
+        # 4. 子基板・捨て基板・スリットのポリゴン抽出
         expected_total_children = board.panels_x * board.panels_y
         
         def find_candidates(poly_list):
-            # まず厳しい判定(1%の誤差)で探し、見つからなければ緩い判定(5%)で探す安全設計
             for tolerance in [0.01, 0.05]:
                 clusters = []
                 for poly in poly_list:
                     matched = False
                     for c in clusters:
-                        # 面積の誤差判定 (0.01 または 0.05)
                         if abs(c['mean'] - poly.area) / c['mean'] < tolerance:
                             c['polys'].append(poly)
                             c['mean'] = sum(p.area for p in c['polys']) / len(c['polys'])
@@ -694,18 +706,16 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
                 
                 candidates = [c for c in clusters if len(c['polys']) == expected_total_children]
                 if candidates:
-                    return candidates # 見つかれば即座に返す
+                    return candidates
                     
-            return [] # どちらの精度でも見つからなければ空リストを返す
+            return []
 
-        # 1. まずVカット線を足さずに、外形線のままで抽出を試みる
         merged_lines_no_cuts = unary_union(board.outline_lines)
         valid_polys = [p for p in polygonize(merged_lines_no_cuts) if p.area > 0.5]
         candidates = find_candidates(valid_polys)
 
         merged_lines_final = merged_lines_no_cuts
 
-        # 2. 見つからなければ、従来の通りVカット線（無限直線）を足して再抽出
         if not candidates:
             cut_lines = [LineString([(vx, board.min_y - 2), (vx, board.max_y + 2)]) for vx in board.v_cuts] + \
                         [LineString([(board.min_x - 2, hy), (board.max_x + 2, hy)]) for hy in board.h_cuts]
@@ -715,7 +725,6 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
 
         board.interpolated_polys = []
 
-        # 3. それでも見つからなければ、0.1mm以下の隙間補間(Auto-Healing)を行う
         if not candidates:
             healed_area = merged_lines_final.buffer(0.05, join_style=2).buffer(-0.05, join_style=2)
             
@@ -755,9 +764,53 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
                 px1, py1, px2, py2 = cp.bounds
                 cx, cy = (px1 + px2) / 2.0, (py1 + py2) / 2.0
                 centers.append((cx, cy))
-                rel_centroids.append((cp.centroid.x - cx, cy - cy)) # 相対重心計算
+                rel_centroids.append((cp.centroid.x - cx, cp.centroid.y - cy))
             board.child_centers = centers
             board.child_rel_centroids = rel_centroids
+
+            # 5. 子基板・捨て基板が抽出できた場合、共有エッジからVカットを再確定
+            #    (寸法線がない、または本数が不足している場合の補完・上書き)
+            if len(v_cuts_found) < expected_vcut_v or len(h_cuts_found) < expected_vcut_h:
+                shared_v_segs = []  # [(x, length), ...]
+                shared_h_segs = []  # [(y, length), ...]
+
+                def _collect_shared_edges(geom):
+                    if geom.is_empty:
+                        return
+                    if geom.geom_type == 'LineString':
+                        coords = list(geom.coords)
+                        for k in range(len(coords) - 1):
+                            x1, y1 = coords[k]
+                            x2, y2 = coords[k + 1]
+                            ln = math.hypot(x2 - x1, y2 - y1)
+                            if ln > 0.5:
+                                if abs(x1 - x2) < 0.05:
+                                    shared_v_segs.append(((x1 + x2) / 2.0, ln))
+                                elif abs(y1 - y2) < 0.05:
+                                    shared_h_segs.append(((y1 + y2) / 2.0, ln))
+                    elif hasattr(geom, 'geoms'):
+                        for g in geom.geoms:
+                            _collect_shared_edges(g)
+
+                # 子基板同士の直接の境目（スリットを挟むペアは交差しないため自動除外）
+                for i in range(len(board.child_polys)):
+                    for j in range(i + 1, len(board.child_polys)):
+                        inter = board.child_polys[i].boundary.intersection(board.child_polys[j].boundary)
+                        _collect_shared_edges(inter)
+
+                # 子基板と捨て基板の直接の境目
+                for cp in board.child_polys:
+                    for wp in board.waste_polys:
+                        inter = cp.boundary.intersection(wp.boundary)
+                        _collect_shared_edges(inter)
+
+                shared_v_clusters = _cluster_lines(shared_v_segs, board.min_x, board.max_x)
+                shared_h_clusters = _cluster_lines(shared_h_segs, board.min_y, board.max_y)
+
+                if len(v_cuts_found) < expected_vcut_v and shared_v_clusters:
+                    board.v_cuts = _finalize_cuts(v_cuts_found, shared_v_clusters, expected_vcut_v)
+                if len(h_cuts_found) < expected_vcut_h and shared_h_clusters:
+                    board.h_cuts = _finalize_cuts(h_cuts_found, shared_h_clusters, expected_vcut_h)
 
     finally:
         if os.path.exists(tmp_path):
