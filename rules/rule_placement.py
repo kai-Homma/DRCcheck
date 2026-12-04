@@ -1,7 +1,7 @@
 import math
 import itertools
 import pandas as pd
-from shapely.geometry import Polygon, Point, LineString
+from shapely.geometry import Polygon, Point, LineString, box
 from shapely.affinity import rotate, translate
 from shapely.ops import unary_union
 
@@ -27,22 +27,83 @@ def _parse_asc_part_line(line, multiplier):
         try: float(s); return True
         except ValueError: return False
 
-    if len(parts) >= 7 and is_num(parts[2]) and is_num(parts[3]) and is_num(parts[4]):
+    if len(parts) >= 6 and is_num(parts[2]) and is_num(parts[3]) and is_num(parts[4]):
         ref, ptype = parts[0], parts[1]
         x = float(parts[2]) * multiplier
         y = float(parts[3]) * multiplier
         ori = float(parts[4]) % 360.0
-        is_top = (parts[6] == 'N') if len(parts) > 6 else True
-        alt_idx = int(parts[7]) if len(parts) > 7 and is_num(parts[7]) else 0
+        
+        is_top = True
+        for p in parts[5:]:
+            if p == 'M': is_top = False; break
+            elif p in ('N', 'U', 'T'): is_top = True; break
+
+        alt_idx = 0
+        for p in parts[5:]:
+            if p.isdigit():
+                alt_idx = int(p)
+                break
+                
         return (ref, ptype, x, y, ori, is_top, alt_idx)
-    elif len(parts) >= 6 and is_num(parts[1]) and is_num(parts[2]) and is_num(parts[3]):
-        ref = f"NoRef_{parts[0]}_{parts[1]}_{parts[2]}"
-        ptype = parts[0]
-        x = float(parts[1]) * multiplier
-        y = float(parts[2]) * multiplier
-        ori = float(parts[3]) % 360.0
-        is_top = (parts[5] == 'N') if len(parts) > 5 else True
-        alt_idx = int(parts[6]) if len(parts) > 6 and is_num(parts[6]) else 0
+    return None
+
+def _get_linestrings(geom):
+    if geom.is_empty: return []
+    if geom.geom_type == 'LineString': return [geom]
+    if geom.geom_type == 'MultiLineString': return list(geom.geoms)
+    if geom.geom_type == 'GeometryCollection':
+        lines = []
+        for g in geom.geoms:
+            if g.geom_type == 'LineString': lines.append(g)
+            elif g.geom_type == 'MultiLineString': lines.extend(list(g.geoms))
+        return lines
+    return []
+
+def _check_orthogonal_violation(poly, line, threshold):
+    coords = list(line.coords)
+    if len(coords) < 2: return None
+    p1, p2 = coords[0], coords[-1]
+    minx, miny, maxx, maxy = poly.bounds
+
+    if abs(p1[0] - p2[0]) < 0.01:
+        vx = p1[0]
+        y1, y2 = sorted([p1[1], p2[1]])
+        if maxy >= y1 and miny <= y2:
+            dx = vx - maxx if maxx < vx else (minx - vx if minx > vx else 0.0)
+            if dx < threshold: return dx
+    elif abs(p1[1] - p2[1]) < 0.01:
+        hy = p1[1]
+        x1, x2 = sorted([p1[0], p2[0]])
+        if maxx >= x1 and minx <= x2:
+            dy = hy - maxy if maxy < hy else (miny - hy if miny > hy else 0.0)
+            if dy < threshold: return dy
+    return None
+
+def _parse_asc_part_line(line, multiplier):
+    parts = line.split()
+    if len(parts) < 4 or line.startswith(('VALUE', 'Regular', 'T', 'PAD', 'NONE', 'CIRCLE', 'OPEN', 'CLOSED', 'COPCLS')):
+        return None
+    def is_num(s):
+        try: float(s); return True
+        except ValueError: return False
+
+    if len(parts) >= 6 and is_num(parts[2]) and is_num(parts[3]) and is_num(parts[4]):
+        ref, ptype = parts[0], parts[1]
+        x = float(parts[2]) * multiplier
+        y = float(parts[3]) * multiplier
+        ori = float(parts[4]) % 360.0
+        
+        is_top = True
+        for p in parts[5:]:
+            if p == 'M': is_top = False; break
+            elif p in ('N', 'U', 'T'): is_top = True; break
+
+        alt_idx = 0
+        for p in parts[5:]:
+            if p.isdigit():
+                alt_idx = int(p)
+                break
+                
         return (ref, ptype, x, y, ori, is_top, alt_idx)
     return None
 
@@ -79,7 +140,6 @@ def _check_orthogonal_violation(poly, line, threshold):
     return None
 
 def _build_placement_context(board):
-    """ASCおよび外形データから面付け展開された部品形状・各種幾何を構築"""
     if hasattr(board, '_placement_context'):
         return board._placement_context
 
@@ -91,14 +151,20 @@ def _build_placement_context(board):
         try: float(s); return True
         except ValueError: return False
 
+    import shlex
     parttype_decals = {}
     in_ptype = False
     for line in lines:
         line = line.strip()
         if line.startswith('*PARTTYPE*'): in_ptype = True; continue
-        elif line.startswith('*') and not line.startswith('*REMARK*'): in_ptype = False
+        elif line.startswith('*') and not line.startswith('*REMARK*'): 
+            first_word = line.split()[0]
+            if first_word.endswith('*') and len(first_word) > 2:
+                in_ptype = False
+                
         if in_ptype and line and not line.startswith('*REMARK*'):
-            parts = line.split()
+            try: parts = shlex.split(line)
+            except ValueError: parts = line.split()
             if len(parts) >= 2 and parts[0] != 'G' and not is_num(parts[0][0]):
                 parttype_decals[parts[0]] = parts[1].split(':')
 
@@ -106,61 +172,175 @@ def _build_placement_context(board):
     smd_decals = set()
     decal_terminals = {}
     decal_dims = {}
+    decal_has_outline = {}
+    
+    decal_polys_temp = {}
+    decal_lines_temp = {}
+    
     current_decal = None
     current_coords = []
-    reading_layer1 = False
+    reading_outline = None
     pts_to_read = 0
     terminals = 0
     in_decal = False
 
+    def finalize_current_decal(d_name):
+        if not d_name: return
+        
+        polys = decal_polys_temp.get(d_name, [])
+        lines = decal_lines_temp.get(d_name, [])
+            
+        if lines:
+            from shapely.ops import polygonize
+            polys.extend(list(polygonize(lines)))
+            
+        merged_outline = None
+        if polys:
+            clean_polys = []
+            for p in polys:
+                clean_p = p if p.is_valid else p.buffer(0)
+                if not clean_p.is_empty:
+                    clean_polys.append(clean_p)
+            if clean_polys:
+                merged = unary_union(clean_polys)
+                if not merged.is_empty:
+                    merged_outline = merged
+        elif lines:
+            merged_lines = unary_union(lines)
+            if not merged_lines.is_empty:
+                minx, miny, maxx, maxy = merged_lines.bounds
+                if maxx > minx and maxy > miny:
+                    merged_outline = box(minx, miny, maxx, maxy)
+
+        # 部品面に外形線が存在しているかのフラグを記録
+        decal_has_outline[d_name] = bool(merged_outline)
+        
+        # ★修正: ターミナル（PAD銅箔）の合成は「TEST」というPartTypeの場合のみ実行する
+        is_test_part = False
+        for ptype, d_list in parttype_decals.items():
+            if ptype.startswith('TEST') and d_name in d_list:
+                is_test_part = True
+                break
+
+        pad_polys = []
+        if is_test_part:
+            d_info = getattr(board, 'decal_pad_defs', {}).get(d_name, {})
+            terms = d_info.get('terminals', [])
+            copper_pads = d_info.get('copper_pads', {})
+            default_pad = copper_pads.get(0, list(copper_pads.values())[0] if copper_pads else None)
+            
+            if terms and default_pad:
+                for t in terms:
+                    tx, ty, pin_num = t['tx'], t['ty'], t['pin']
+                    pdef = copper_pads.get(pin_num, copper_pads.get(0, default_pad))
+                    if pdef:
+                        plen = pdef.get('length', pdef.get('h', 0.5))
+                        pwid = pdef.get('width', pdef.get('w', 0.45))
+                        if plen > 0 and pwid > 0:
+                            shape = pdef.get('shape', 'R')
+                            if shape == 'R' and abs(plen - pwid) < 0.001:
+                                pad_polys.append(Point(tx, ty).buffer(plen/2.0, resolution=16))
+                            else:
+                                pad_box = box(-plen/2.0, -pwid/2.0, plen/2.0, pwid/2.0)
+                                pad_ori = pdef.get('ori', 0.0)
+                                if abs(pad_ori) > 0.01:
+                                    pad_box = rotate(pad_box, pad_ori, origin=(0,0), use_radians=False)
+                                pad_polys.append(translate(pad_box, xoff=tx, yoff=ty))
+        
+        final_polys = []
+        if merged_outline: final_polys.append(merged_outline)
+        if pad_polys: final_polys.extend(pad_polys)
+        
+        if final_polys:
+            clean_final = []
+            for p in final_polys:
+                clean_p = p if p.is_valid else p.buffer(0)
+                if not clean_p.is_empty:
+                    clean_final.append(clean_p)
+                    
+            if clean_final:
+                final_merged = unary_union(clean_final)
+                decals_bboxes[d_name] = final_merged
+                minx, miny, maxx, maxy = final_merged.bounds
+                decal_dims[d_name] = (maxx - minx, maxy - miny)
+
     for line in lines:
         line = line.strip()
-        if line.startswith('*PARTDECAL*'): in_decal = True; continue
-        elif line.startswith('*') and not line.startswith('*REMARK*'): in_decal = False
+        if line.startswith('*PARTDECAL*'): 
+            in_decal = True
+            continue
+        elif line.startswith('*') and not line.startswith('*REMARK*'):
+            first_word = line.split()[0]
+            if first_word.endswith('*') and len(first_word) > 2:
+                in_decal = False
+                finalize_current_decal(current_decal)
+                current_decal = None
 
         if in_decal and line and not line.startswith('*REMARK*'):
             parts = line.split()
+            
             if len(parts) >= 6 and parts[1] in ('M', 'I', 'U', 'MILS', 'INCH', 'INCHES') and is_num(parts[2]):
-                if current_decal and current_coords:
-                    xs = [p[0] for p in current_coords]; ys = [p[1] for p in current_coords]
-                    if max(xs) > min(xs) and max(ys) > min(ys):
-                        decals_bboxes[current_decal] = Polygon([(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))])
-                        decal_dims[current_decal] = (max(xs) - min(xs), max(ys) - min(ys))
+                finalize_current_decal(current_decal)
                 current_decal = parts[0]
                 smd_decals.add(current_decal)
-                try: terminals = int(parts[5])
+                decal_polys_temp[current_decal] = []
+                decal_lines_temp[current_decal] = []
+                try: terminals = int(parts[5]) if len(parts) > 5 else 0
                 except ValueError: terminals = 0
                 decal_terminals[current_decal] = terminals
                 current_coords = []
-                reading_layer1 = False
+                reading_outline = None
+                pts_to_read = 0
             else:
                 if current_decal:
-                    if parts[0] == '0' and len(parts) >= 3:
-                        try:
-                            if float(parts[1]) > 0 and current_decal in smd_decals:
-                                smd_decals.remove(current_decal)
-                        except ValueError: pass
+                    # PADブロックの検知
+                    if parts[0] == 'PAD':
+                        board._placement_context_in_pad = True
+                    elif parts[0] in ('OPEN', 'CLOSED', 'CIRCLE', 'COPCLS', 'T') or parts[0].startswith('T'):
+                        board._placement_context_in_pad = False
 
-                    if parts[0] in ('CLOSED', 'OPEN', 'CIRCLE'):
-                        if len(parts) >= 5 and parts[4] == '1':
-                            reading_layer1 = True
+                    # ★修正: PAD定義ブロック内にいる時のみDIP判定を行う
+                    if getattr(board, '_placement_context_in_pad', False):
+                        if parts[0] == '0' and len(parts) >= 2:
+                            try:
+                                if float(parts[1]) > 0 and current_decal in smd_decals:
+                                    smd_decals.remove(current_decal)
+                            except ValueError:
+                                pass
+
+                    if parts[0] in ('CLOSED', 'OPEN', 'CIRCLE', 'COPCLS'):
+                        # シルク層を除外し、部品面層(0, 1, 11, 21)のみを対象にする
+                        if len(parts) >= 5 and parts[4] in ('0', '1', '11', '21'):
+                            reading_outline = parts[0]
                             try: pts_to_read = int(parts[1])
                             except ValueError: pts_to_read = 0
+                            current_coords = []
                         else:
-                            reading_layer1 = False
+                            reading_outline = None
                             pts_to_read = 0
-                    elif reading_layer1 and pts_to_read > 0:
+                            current_coords = []
+                            
+                    elif reading_outline and pts_to_read > 0:
                         if len(parts) >= 2 and is_num(parts[0]) and is_num(parts[1]):
                             current_coords.append((to_mm(parts[0]), to_mm(parts[1])))
                             pts_to_read -= 1
+                            
                         if pts_to_read <= 0:
-                            reading_layer1 = False
+                            if reading_outline in ('CLOSED', 'COPCLS') and len(current_coords) >= 3:
+                                decal_polys_temp[current_decal].append(Polygon(current_coords))
+                            elif reading_outline == 'OPEN' and len(current_coords) >= 2:
+                                decal_lines_temp[current_decal].append(LineString(current_coords))
+                            elif reading_outline == 'CIRCLE' and len(current_coords) >= 2:
+                                p1x, p1y = current_coords[0]
+                                p2x, p2y = current_coords[1]
+                                cx, cy = (p1x + p2x) / 2.0, (p1y + p2y) / 2.0
+                                r = math.hypot(p2x - p1x, p2y - p1y) / 2.0
+                                if r > 0:
+                                    decal_polys_temp[current_decal].append(Point(cx, cy).buffer(r, resolution=16))
+                            reading_outline = None
+                            current_coords = []
 
-    if current_decal and current_coords:
-        xs = [p[0] for p in current_coords]; ys = [p[1] for p in current_coords]
-        if max(xs) > min(xs) and max(ys) > min(ys):
-            decals_bboxes[current_decal] = Polygon([(min(xs), min(ys)), (max(xs), min(ys)), (max(xs), max(ys)), (min(xs), max(ys))])
-            decal_dims[current_decal] = (max(xs) - min(xs), max(ys) - min(ys))
+    finalize_current_decal(current_decal)
 
     placed_parts_top = {}
     placed_parts_bot = {}
@@ -170,7 +350,10 @@ def _build_placement_context(board):
     for line in lines:
         line = line.strip()
         if line.startswith('*PART*'): in_part = True; continue
-        elif line.startswith('*') and not line.startswith('*REMARK*'): in_part = False
+        elif line.startswith('*') and not line.startswith('*REMARK*'): 
+            first_word = line.split()[0]
+            if first_word.endswith('*') and len(first_word) > 2:
+                in_part = False
 
         if in_part and line and not line.startswith('*REMARK*'):
             parsed = _parse_asc_part_line(line, multiplier)
@@ -179,12 +362,19 @@ def _build_placement_context(board):
                 raw_parts_list.append(parsed)
 
                 category = ptype_name.split('@')[0] if '@' in ptype_name else ptype_name
+                
                 if '@' in ptype_name:
                     d_name = ptype_name.split('@')[1]
                 else:
                     if ptype_name in parttype_decals:
                         d_list = parttype_decals[ptype_name]
-                        d_name = d_list[alt_idx] if alt_idx < len(d_list) else d_list[0]
+                        target_decal = d_list[alt_idx] if alt_idx < len(d_list) else d_list[0]
+                        if target_decal not in decals_bboxes:
+                            for fallback_decal in d_list:
+                                if fallback_decal in decals_bboxes:
+                                    target_decal = fallback_decal
+                                    break
+                        d_name = target_decal
                     else:
                         d_name = ptype_name
 
@@ -263,8 +453,9 @@ def _build_placement_context(board):
         'smd_decals': smd_decals,
         'decal_terminals': decal_terminals,
         'decal_dims': decal_dims,
-        'placed_parts_top': placed_parts_top,  # ← 追加
-        'placed_parts_bot': placed_parts_bot,  # ← 追加
+        'decal_has_outline': decal_has_outline, # ★追加
+        'placed_parts_top': placed_parts_top,
+        'placed_parts_bot': placed_parts_bot,
         'panelized_top': panelized_top,
         'panelized_bot': panelized_bot,
         'entire_panel': entire_panel,
@@ -657,6 +848,11 @@ def check_vcut_component_clearance(board):
         for ref, data in p_dict.items():
             poly = data['poly']
             cat = data['category']
+            
+            # ★ 修正: TEST-VCUT (Vカットテスト部品) はVカット上に乗るのが正常なため、離隔チェックから除外する
+            if cat.startswith('TEST-VCUT'):
+                continue
+                
             base_ref = ref.split('_')[0]
 
             for v_line in ctx['processed_infinite_vcuts']:
@@ -722,10 +918,46 @@ def check_inter_component_clearance(board, min_clearance=0.5):
     return _fmt(name, "PASS", f"すべての部品が規定距離 (通常{min_clearance}mm / シールド間0.3mm) 以上を確保しています")
 
 # ==========================================
+# 10. 部品外形 (Outline) 存在チェック
+# ==========================================
+def check_component_outlines(board):
+    name = "10. 部品外形 (Outline) 存在チェック"
+    ctx = _build_placement_context(board)
+    
+    errors = []
+    error_pts = []
+    
+    for p in ctx['raw_parts']:
+        ref, ptype, x, y, ori, is_top, alt_idx = p
+        
+        category = ptype.split('@')[0] if '@' in ptype else ptype
+        # ★修正: TESTパーツもエラーチェックの対象外とする
+        if category.startswith(('PG', 'TEST-VCUT', 'WIRERND', 'RCGMARK', 'TEST')): 
+            continue
+            
+        if '@' in ptype:
+            d_name = ptype.split('@')[1]
+        else:
+            if ptype in ctx['parttype_decals']:
+                d_list = ctx['parttype_decals'][ptype]
+                d_name = d_list[alt_idx] if alt_idx < len(d_list) else d_list[0]
+            else:
+                d_name = ptype
+                
+        if not ctx['decal_has_outline'].get(d_name, False):
+            layer_str = "Top" if is_top else "Bottom"
+            errors.append(f"【{layer_str}面】{ref} ({d_name}): 部品面層(0, 1, 11, 21)に外形線(CLOSED/OPEN等)が定義されていません")
+            error_pts.append((x, y))
+            
+    if errors:
+        return _fmt(name, "FAIL", f"外形線が定義されていない部品が {len(errors)} 件あります", errors, error_pts)
+    return _fmt(name, "PASS", "すべての部品に部品面層の外形線が定義されています")
+
+# ==========================================
 # 一括オーケストレーター
 # ==========================================
 def run_all_placement_rules(board):
-    """配置検査の全9ルールを一括実行し、共通フォーマットのリストで返す"""
+    """配置検査の全10ルールを一括実行し、共通フォーマットのリストで返す"""
     return [
         check_press_guide(board),
         check_rcgmark(board),
@@ -735,5 +967,6 @@ def run_all_placement_rules(board):
         check_coordinate_grid(board),
         check_panel_edge_and_keepout(board),
         check_vcut_component_clearance(board),
-        check_inter_component_clearance(board)
+        check_inter_component_clearance(board),
+        check_component_outlines(board) # ★ここに追加
     ]

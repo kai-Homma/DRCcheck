@@ -116,13 +116,87 @@ def _get_cached_mask_poly(board, side):
     setattr(board, attr, poly)
     return poly
 
+# def _extract_smd_pads_for_layer(board, layer_name):
+#     decal_defs = getattr(board, 'decal_pad_defs', {})
+#     pads = []
+    
+#     # ★デバッグ：ガーバーとの照合を完全に無効化
+#     resist_tree = None 
+
+#     for ref, comp in board.components.items():
+#         if comp.get('Layer', 'Top') != layer_name: continue
+#         base_ptype = comp.get('PartType', '').split('@')[0].upper()
+#         if base_ptype in ('PG', 'TEST-VCUT', 'WIRERND') or base_ptype.startswith('RCGMARK'): continue
+
+#         d_name = comp.get('Decal', '')
+#         d_info = decal_defs.get(d_name, {})
+
+#         cx, cy, comp_ori = comp.get('X', 0.0), comp.get('Y', 0.0), comp.get('Ori', 0.0)
+#         terms = d_info.get('terminals', [])
+#         mask_pads = d_info.get('mask_pads', {})
+#         copper_pads = d_info.get('copper_pads', {})
+#         pad_dict = mask_pads if mask_pads else copper_pads
+#         default_pad = pad_dict.get(0, list(pad_dict.values())[0] if pad_dict else {'length': 0.5, 'width': 0.45, 'ori': 0.0})
+
+#         if terms:
+#             for t_item in terms:
+#                 tx, ty, pin_num = t_item['tx'], t_item['ty'], t_item['pin']
+                
+#                 # ★デバッグ：THスキップも無効化し、強制的に全ピンを描画
+#                 pdef = pad_dict.get(pin_num, pad_dict.get(0, default_pad))
+#                 plen, pwid, pad_ori = pdef.get('length', pdef.get('h', 0.5)), pdef.get('width', pdef.get('w', 0.45)), pdef.get('ori', 0.0)
+
+#                 p_box = box(-plen / 2.0, -pwid / 2.0, plen / 2.0, pwid / 2.0)
+#                 if abs(pad_ori) > 0.01:
+#                     actual_pad_ori = -pad_ori if layer_name == 'Bottom' else pad_ori
+#                     p_box = rotate(p_box, actual_pad_ori, origin=(0, 0), use_radians=False)
+                
+#                 actual_tx = -tx if layer_name == 'Bottom' else tx
+#                 actual_comp_ori = -comp_ori if layer_name == 'Bottom' else comp_ori
+                
+#                 p_box = translate(p_box, xoff=actual_tx, yoff=ty)
+#                 if abs(actual_comp_ori) > 0.01:
+#                     p_box = rotate(p_box, actual_comp_ori, origin=(0, 0), use_radians=False)
+#                 p_box = translate(p_box, xoff=cx, yoff=cy)
+
+#                 # ガーバーとすり替えず、計算結果の枠(p_box)をそのまま採用
+#                 target_geoms = [p_box]
+
+#                 for sub_idx, g in enumerate(target_geoms):
+#                     pads.append({'ref': ref, 'pin': f"{pin_num}-{sub_idx+1}" if len(target_geoms) > 1 else str(pin_num), 'poly': g, 'cx': g.centroid.x, 'cy': g.centroid.y, 'decal': d_name})
+#         else:
+#             w, h = (0.5, 1.0) if '1005' in d_name else (0.3, 0.6)
+#             p_box = box(-w / 2.0, -h / 2.0, w / 2.0, h / 2.0)
+            
+#             actual_comp_ori = -comp_ori if layer_name == 'Bottom' else comp_ori
+#             if abs(actual_comp_ori) > 0.01:
+#                 p_box = rotate(p_box, actual_comp_ori, origin=(0,0), use_radians=False)
+#             p_box = translate(p_box, xoff=cx, yoff=cy)
+
+#             # 同様にそのまま採用
+#             target_geoms = [p_box]
+
+#             for sub_idx, g in enumerate(target_geoms):
+#                 pads.append({'ref': ref, 'pin': f"1-{sub_idx+1}" if len(target_geoms) > 1 else "1", 'poly': g, 'cx': g.centroid.x, 'cy': g.centroid.y, 'decal': d_name})
+
+#     return pads
+
+# def _check_metal_mask_opening_for_layer(board, layer_name):
+#     pads = _extract_smd_pads_for_layer(board, layer_name)
+    
+#     # ★デバッグ：抽出したすべてのASCパッド枠をビューワーに送る
+#     debug_polys = [p['poly'] for p in pads]
+
+#     # デバッグ中はエラーのバツ印を出さないようにする
+#     errors, error_pts = [], []
+    
+#     return errors, error_pts, debug_polys, "Checked"
+
 def _extract_smd_pads_for_layer(board, layer_name):
     decal_defs = getattr(board, 'decal_pad_defs', {})
-    resist_poly = _get_cached_mask_poly(board, layer_name)
     
-    resist_geoms = resist_poly.geoms if hasattr(resist_poly, 'geoms') else [resist_poly]
-    has_resist = bool(resist_geoms and not resist_poly.is_empty)
-    resist_tree = STRtree(resist_geoms) if has_resist else None
+    # ★ デバッグ用：レジストガーバーとの重ね合わせ(すり替え)を完全に無効化する
+    resist_tree = None
 
     pads = []
     for ref, comp in board.components.items():
@@ -152,8 +226,8 @@ def _extract_smd_pads_for_layer(board, layer_name):
                 elif 0 in th_pins and pin_num not in mask_pads and pin_num not in copper_pads:
                     is_th = True
                     
-                if is_th:
-                    continue
+                # if is_th:
+                #     continue
 
                 pdef = pad_dict.get(pin_num, pad_dict.get(0, default_pad))
                 plen, pwid, pad_ori = pdef.get('length', pdef.get('h', 0.5)), pdef.get('width', pdef.get('w', 0.45)), pdef.get('ori', 0.0)
@@ -163,7 +237,6 @@ def _extract_smd_pads_for_layer(board, layer_name):
                     actual_pad_ori = -pad_ori if layer_name == 'Bottom' else pad_ori
                     p_box = rotate(p_box, actual_pad_ori, origin=(0, 0), use_radians=False)
                 
-                # ★ 再修正: Bottom面部品のピン座標と回転を反転させる (ズレ修正)
                 actual_tx = -tx if layer_name == 'Bottom' else tx
                 actual_comp_ori = -comp_ori if layer_name == 'Bottom' else comp_ori
                 
@@ -172,17 +245,8 @@ def _extract_smd_pads_for_layer(board, layer_name):
                     p_box = rotate(p_box, actual_comp_ori, origin=(0, 0), use_radians=False)
                 p_box = translate(p_box, xoff=cx, yoff=cy)
 
-                target_geoms = []
-                if resist_tree:
-                    hit_idx = resist_tree.query(p_box)
-                    valid_hits = [resist_geoms[i] for i in hit_idx if resist_geoms[i].intersects(p_box) and resist_geoms[i].area > 0.005]
-                    
-                    if valid_hits:
-                        # 面積最大の図形のみ採用しVIAを除外
-                        best_geom = max(valid_hits, key=lambda g: g.intersection(p_box).area)
-                        target_geoms = [best_geom]
-
-                if not target_geoms: target_geoms = [p_box]
+                # ガーバーへのすり替えを行わず、計算結果の p_box を直接採用する
+                target_geoms = [p_box]
                 for sub_idx, g in enumerate(target_geoms):
                     pads.append({'ref': ref, 'pin': f"{pin_num}-{sub_idx+1}" if len(target_geoms) > 1 else str(pin_num), 'poly': g, 'cx': g.centroid.x, 'cy': g.centroid.y, 'decal': d_name})
         else:
@@ -190,38 +254,126 @@ def _extract_smd_pads_for_layer(board, layer_name):
                 continue
                 
             w, h = (0.5, 1.0) if '1005' in d_name else (0.3, 0.6)
-            b = box(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
+            p_box = box(-w / 2.0, -h / 2.0, w / 2.0, h / 2.0)
             
             actual_comp_ori = -comp_ori if layer_name == 'Bottom' else comp_ori
             if abs(actual_comp_ori) > 0.01:
-                b = rotate(b, actual_comp_ori, origin=(cx, cy), use_radians=False)
+                p_box = rotate(p_box, actual_comp_ori, origin=(0,0), use_radians=False)
+            p_box = translate(p_box, xoff=cx, yoff=cy)
 
-            target_geoms = []
-            if resist_tree:
-                hit_idx = resist_tree.query(b)
-                valid_hits = [resist_geoms[i] for i in hit_idx if resist_geoms[i].intersects(b) and resist_geoms[i].area > 0.005]
-                
-                if valid_hits:
-                    best_geom = max(valid_hits, key=lambda g: g.intersection(b).area)
-                    target_geoms = [best_geom]
-
-            if not target_geoms: target_geoms = [b]
+            # ガーバーへのすり替えを行わず、計算結果の p_box を直接採用する
+            target_geoms = [p_box]
             for sub_idx, g in enumerate(target_geoms):
                 pads.append({'ref': ref, 'pin': f"1-{sub_idx+1}" if len(target_geoms) > 1 else "1", 'poly': g, 'cx': g.centroid.x, 'cy': g.centroid.y, 'decal': d_name})
 
     return pads
+# def _extract_smd_pads_for_layer(board, layer_name):
+#     decal_defs = getattr(board, 'decal_pad_defs', {})
+#     resist_poly = _get_cached_mask_poly(board, layer_name)
+    
+#     resist_geoms = resist_poly.geoms if hasattr(resist_poly, 'geoms') else [resist_poly]
+#     has_resist = bool(resist_geoms and not resist_poly.is_empty)
+#     resist_tree = STRtree(resist_geoms) if has_resist else None
 
-# ... (中間関数の続き) ...
+#     pads = []
+#     for ref, comp in board.components.items():
+#         if comp.get('Layer', 'Top') != layer_name: continue
+#         base_ptype = comp.get('PartType', '').split('@')[0].upper()
+#         if base_ptype in ('PG', 'TEST-VCUT', 'WIRERND') or base_ptype.startswith('RCGMARK'): continue
+
+#         d_name = comp.get('Decal', '')
+#         d_info = decal_defs.get(d_name, {})
+
+#         cx, cy, comp_ori = comp.get('X', 0.0), comp.get('Y', 0.0), comp.get('Ori', 0.0)
+#         terms = d_info.get('terminals', [])
+#         mask_pads = d_info.get('mask_pads', {})
+#         copper_pads = d_info.get('copper_pads', {})
+#         pad_dict = mask_pads if mask_pads else copper_pads
+#         default_pad = pad_dict.get(0, list(pad_dict.values())[0] if pad_dict else {'length': 0.5, 'width': 0.45, 'ori': 0.0})
+        
+#         th_pins = d_info.get('th_pins', set())
+
+#         if terms:
+#             for t_item in terms:
+#                 tx, ty, pin_num = t_item['tx'], t_item['ty'], t_item['pin']
+                
+#                 is_th = False
+#                 if pin_num in th_pins:
+#                     is_th = True
+#                 elif 0 in th_pins and pin_num not in mask_pads and pin_num not in copper_pads:
+#                     is_th = True
+                    
+#                 if is_th:
+#                     continue
+
+#                 pdef = pad_dict.get(pin_num, pad_dict.get(0, default_pad))
+#                 plen, pwid, pad_ori = pdef.get('length', pdef.get('h', 0.5)), pdef.get('width', pdef.get('w', 0.45)), pdef.get('ori', 0.0)
+
+#                 p_box = box(-pwid / 2.0, -plen / 2.0, pwid / 2.0, plen / 2.0)
+#                 if abs(pad_ori) > 0.01:
+#                     actual_pad_ori = -pad_ori if layer_name == 'Bottom' else pad_ori
+#                     p_box = rotate(p_box, actual_pad_ori, origin=(0, 0), use_radians=False)
+                
+#                 # ★ 再修正: Bottom面部品のピン座標と回転を反転させる (ズレ修正)
+#                 actual_tx = -tx if layer_name == 'Bottom' else tx
+#                 actual_comp_ori = -comp_ori if layer_name == 'Bottom' else comp_ori
+                
+#                 p_box = translate(p_box, xoff=actual_tx, yoff=ty)
+#                 if abs(actual_comp_ori) > 0.01:
+#                     p_box = rotate(p_box, actual_comp_ori, origin=(0, 0), use_radians=False)
+#                 p_box = translate(p_box, xoff=cx, yoff=cy)
+
+#                 target_geoms = []
+#                 if resist_tree:
+#                     hit_idx = resist_tree.query(p_box)
+#                     valid_hits = [resist_geoms[i] for i in hit_idx if resist_geoms[i].intersects(p_box) and resist_geoms[i].area > 0.005]
+                    
+#                     if valid_hits:
+#                         # 面積最大の図形のみ採用しVIAを除外
+#                         best_geom = max(valid_hits, key=lambda g: g.intersection(p_box).area)
+#                         target_geoms = [best_geom]
+
+#                 if not target_geoms: target_geoms = [p_box]
+#                 for sub_idx, g in enumerate(target_geoms):
+#                     pads.append({'ref': ref, 'pin': f"{pin_num}-{sub_idx+1}" if len(target_geoms) > 1 else str(pin_num), 'poly': g, 'cx': g.centroid.x, 'cy': g.centroid.y, 'decal': d_name})
+#         else:
+#             if not d_info.get('is_smd', True):
+#                 continue
+                
+#             w, h = (0.5, 1.0) if '1005' in d_name else (0.3, 0.6)
+#             b = box(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
+            
+#             actual_comp_ori = -comp_ori if layer_name == 'Bottom' else comp_ori
+#             if abs(actual_comp_ori) > 0.01:
+#                 b = rotate(b, actual_comp_ori, origin=(cx, cy), use_radians=False)
+
+#             target_geoms = []
+#             if resist_tree:
+#                 hit_idx = resist_tree.query(b)
+#                 valid_hits = [resist_geoms[i] for i in hit_idx if resist_geoms[i].intersects(b) and resist_geoms[i].area > 0.005]
+                
+#                 if valid_hits:
+#                     best_geom = max(valid_hits, key=lambda g: g.intersection(b).area)
+#                     target_geoms = [best_geom]
+
+#             if not target_geoms: target_geoms = [b]
+#             for sub_idx, g in enumerate(target_geoms):
+#                 pads.append({'ref': ref, 'pin': f"1-{sub_idx+1}" if len(target_geoms) > 1 else "1", 'poly': g, 'cx': g.centroid.x, 'cy': g.centroid.y, 'decal': d_name})
+
+#     return pads
 
 def _check_metal_mask_opening_for_layer(board, layer_name):
     pads = _extract_smd_pads_for_layer(board, layer_name)
     mm_file = board.top_mm_file if layer_name == "Top" else board.bot_mm_file
     
-    if not pads: return [], [], None, "No_SMD"
-    if not mm_file: return ["ガーバーファイルなし"], [], None, "No_Gerber"
+    # ★ デバッグ用：抽出したすべてのASCパッド枠をビューワーに描画させる
+    debug_polys = [p['poly'] for p in pads]
+
+    if not pads: return [], [], debug_polys, "No_SMD"
+    if not mm_file: return ["ガーバーファイルなし"], [], debug_polys, "No_Gerber"
 
     mm_poly = _get_cached_mm_poly(board, layer_name)
-    if mm_poly.is_empty: return ["有効な開口なし"], [], None, "No_Opening"
+    if mm_poly.is_empty: return ["有効な開口なし"], [], debug_polys, "No_Opening"
 
     mm_geoms = mm_poly.geoms if hasattr(mm_poly, 'geoms') else [mm_poly]
     mm_tree = STRtree(mm_geoms) if mm_geoms else None
@@ -239,7 +391,35 @@ def _check_metal_mask_opening_for_layer(board, layer_name):
             errors.append(f"【{layer_name}面】{ref} pin{pin}: レジスト開口部にメタルマスク開口がありません [X={cx:.2f}, Y={cy:.2f}]")
             error_pts.append((cx, cy))
             
-    return errors, error_pts, None, "Checked"
+    return errors, error_pts, debug_polys, "Checked"
+
+# def _check_metal_mask_opening_for_layer(board, layer_name):
+#     pads = _extract_smd_pads_for_layer(board, layer_name)
+#     mm_file = board.top_mm_file if layer_name == "Top" else board.bot_mm_file
+    
+#     if not pads: return [], [], None, "No_SMD"
+#     if not mm_file: return ["ガーバーファイルなし"], [], None, "No_Gerber"
+
+#     mm_poly = _get_cached_mm_poly(board, layer_name)
+#     if mm_poly.is_empty: return ["有効な開口なし"], [], None, "No_Opening"
+
+#     mm_geoms = mm_poly.geoms if hasattr(mm_poly, 'geoms') else [mm_poly]
+#     mm_tree = STRtree(mm_geoms) if mm_geoms else None
+
+#     errors, error_pts = [], []
+#     for p in pads:
+#         poly, cx, cy, ref, pin = p['poly'], p['cx'], p['cy'], p['ref'], p['pin']
+#         inter = Polygon()
+#         if mm_tree:
+#             hit_idx = mm_tree.query(poly)
+#             if len(hit_idx) > 0:
+#                 inter = poly.intersection(unary_union([mm_geoms[i] for i in hit_idx]))
+
+#         if inter.is_empty or inter.area < 0.001:
+#             errors.append(f"【{layer_name}面】{ref} pin{pin}: レジスト開口部にメタルマスク開口がありません [X={cx:.2f}, Y={cy:.2f}]")
+#             error_pts.append((cx, cy))
+            
+#     return errors, error_pts, None, "Checked"
 
 def _check_metal_mask_shape_by_factory_for_layer(board, layer_name):
     factory = getattr(board, 'factory', '秋田')
@@ -287,12 +467,13 @@ def _check_metal_mask_shape_by_factory_for_layer(board, layer_name):
             
             rect_area = rect.area
             actual_area = best_mask.area
-            obround_area = rect_area - (1.0 - math.pi / 4.0) * (min_side ** 2)
             
-            if abs(actual_area - obround_area) < abs(actual_area - rect_area) * 0.8:
-                is_rectangle = False
+            missing_area_ratio = (rect_area - actual_area) / rect_area if rect_area > 0 else 0
+            
+            if missing_area_ratio >= 0.015:
+                is_rectangle = False  # 角が丸いので合格(長丸扱い)
             else:
-                is_rectangle = True
+                is_rectangle = True   # 角が尖っているので角型
 
         if factory == "秋田" and is_rectangle:
             errors.append(f"【{layer_name}面】{p['ref']} pin{p['pin']} ({p.get('decal')}): 秋田規定(長丸)に反して「角型」です [X={p['cx']:.2f}, Y={p['cy']:.2f}]")

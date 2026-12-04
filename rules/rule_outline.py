@@ -2,14 +2,14 @@ import math
 from shapely.geometry import LineString, Point
 from shapely.ops import unary_union
 
-def _fmt(name, status, summary, errors=None, error_pts=None):
-    """共通ルール結果フォーマット"""
+def _fmt(name, status, summary, errors=None, error_pts=None, debug_polys=None):
     return {
         "name": name,
         "status": status,
         "summary": summary,
         "errors": errors or [],
-        "error_pts": error_pts or []
+        "error_pts": error_pts or [],
+        "debug_polys": debug_polys or []
     }
 
 # ==========================================
@@ -304,10 +304,27 @@ def check_slit_width(board):
     return _fmt(name, "PASS", f"すべてのスリット幅が規定値 (1.0mm以上) を満たしています (検出数: {len(board.slit_polys)}件)")
 
 # ==========================================
+# 10. 外形線の隙間・自動補間チェック (新規追加)
+# ==========================================
+def check_outline_interpolation(board):
+    name = "10. 外形線の隙間・自動補間チェック"
+    interpolated = getattr(board, 'interpolated_polys', [])
+    
+    if not interpolated:
+        return _fmt(name, "PASS", "外形線は完全に閉じており、隙間補間処理は行われませんでした。")
+        
+    errors = ["外形線に0.1mm以下の隙間または切り欠きがあったため、システムが自動補間（強制結合）を行いました。図形のハイライト箇所を確認してください。"]
+    error_pts = []
+    
+    for poly in interpolated:
+        error_pts.append((poly.centroid.x, poly.centroid.y))
+            
+    return _fmt(name, "FAIL", f"外形線に微小な隙間（ガーバー不備）が {len(interpolated)} 箇所検出されました。", errors, error_pts, debug_polys=interpolated)
+
+# ==========================================
 # 一括オーケストレーター
 # ==========================================
 def run_all_outline_rules(board):
-    """外形検査の全ルールを個別リストとして返却"""
     expected_vcuts = (len(board.v_cuts) if board.v_cuts else 0) + (len(board.h_cuts) if board.h_cuts else 0)
     return [
         check_dimensions(board),
@@ -318,5 +335,6 @@ def run_all_outline_rules(board):
         check_vcut_rules(board),
         check_sheet_corner_chamfer(board),
         check_acute_angles(board),
-        check_slit_width(board)
+        check_slit_width(board),
+        check_outline_interpolation(board) # ★ここに追加
     ]

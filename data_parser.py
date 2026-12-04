@@ -299,9 +299,13 @@ def parse_asc(asc_content, board):
             in_decal = True
             continue
         elif stripped.startswith('*') and not stripped.startswith('*REMARK*'):
-            in_decal = False
-            current_decal = None
-            current_pad_pin = None
+            # ★真の原因の修正：シルク文字の「*」単体をセクション終了と誤認しないようにする
+            # PADSのセクションヘッダー（*PART* など）は必ず * で終わり、長さが2より大きい
+            first_word = stripped.split()[0]
+            if first_word.endswith('*') and len(first_word) > 2:
+                in_decal = False
+                current_decal = None
+                current_pad_pin = None
 
         if in_decal and stripped and not stripped.startswith('*REMARK*'):
             parts = stripped.split()
@@ -311,49 +315,91 @@ def parse_asc(asc_content, board):
                     'terminals': [], 'mask_pads': {}, 'copper_pads': {}, 'is_smd': True, 'th_pins': set()
                 }
                 current_pad_pin = None
+                
             elif current_decal:
-                if parts[0] == '0' and len(parts) >= 3:
-                    try:
-                        if float(parts[1]) > 0:
-                            board.decal_pad_defs[current_decal]['is_smd'] = False
-                            pin_key = current_pad_pin if current_pad_pin is not None else 0
-                            board.decal_pad_defs[current_decal]['th_pins'].add(pin_key)
-                    except ValueError:
-                        pass
-                elif stripped.startswith('T'):
-                    rest = stripped[1:].strip().split()
-                    if len(rest) >= 2 and is_number(rest[0]) and is_number(rest[1]):
-                        tx = to_mm(rest[0])
-                        ty = to_mm(rest[1])
-                        pin_num = int(rest[-1]) if is_number(rest[-1]) else len(board.decal_pad_defs[current_decal]['terminals']) + 1
+                if parts[0] in ('OPEN', 'CLOSED', 'CIRCLE', 'COPCLS', 'COPCIR', 'KPTCLS', 'KPTCIR', 'VALUE', 'NONE', 'Regular', 'T') or parts[0].startswith('T'):
+                    current_pad_pin = None
+
+                if current_pad_pin is not None:
+                    if parts[0] == '0' and len(parts) >= 2:
+                        try:
+                            if float(parts[1]) > 0:
+                                board.decal_pad_defs[current_decal]['is_smd'] = False
+                                board.decal_pad_defs[current_decal]['th_pins'].add(current_pad_pin)
+                        except ValueError:
+                            pass
+
+                # PAD宣言の検知
+                elif parts[0] == 'PAD' and len(parts) >= 2 and is_number(parts[1]):
+                    current_pad_pin = int(parts[1])
+                # # ★ 真のドリル穴(DIP)判定：Layer 0（全層）のパッドサイズが 0 より大きいかで判定する
+                # if parts[0] == '0' and len(parts) >= 2:
+                #     try:
+                #         if float(parts[1]) > 0:
+                #             board.decal_pad_defs[current_decal]['is_smd'] = False
+                #             pin_key = current_pad_pin if current_pad_pin is not None else 0
+                #             board.decal_pad_defs[current_decal]['th_pins'].add(pin_key)
+                #     except ValueError:
+                #         pass
+                
+                # ターミナル座標の取得
+                if stripped.startswith('T') and len(stripped) > 1 and stripped[1] in ' 0123456789-.':
+                    t_parts = stripped[1:].strip().split()
+                    if len(t_parts) >= 2 and is_number(t_parts[0]) and is_number(t_parts[1]):
+                        tx = to_mm(t_parts[0])
+                        ty = to_mm(t_parts[1])
+                        if t_parts[-1].isdigit():
+                            pin_num = int(t_parts[-1])
+                        else:
+                            pin_num = len(board.decal_pad_defs[current_decal]['terminals']) + 1
                         board.decal_pad_defs[current_decal]['terminals'].append({'tx': tx, 'ty': ty, 'pin': pin_num})
 
                 elif parts[0] == 'PAD' and len(parts) >= 2 and is_number(parts[1]):
                     current_pad_pin = int(parts[1])
 
-                elif parts[0] in ('23', '24', '28', '-2'):
+                # current_pad_pin が有効な場合のみ寸法をパースする
+                elif current_pad_pin is not None and parts[0] in ('0', '1', '2', '3', '4', '21', '23', '24', '28', '-1', '-2'):
                     if len(parts) >= 2 and is_number(parts[1]):
                         size = to_mm(parts[1])
                         length = size
                         fin_ori = 0.0
-                        shape_str = 'R' # デフォルトを丸形(Round)とする
-
-                        # ★ 修正: ASCデータから正確な形状コード(S, RF, R, OFなど)を取得
+                        shape_str = 'R'
                         if len(parts) >= 3 and not is_number(parts[2]):
                             shape_str = parts[2].upper()
-
                         if len(parts) >= 5 and is_number(parts[4]) and float(parts[4]) > 0:
                             length = to_mm(parts[4])
                         if len(parts) >= 4 and is_number(parts[3]):
                             fin_ori = float(parts[3])
 
+                        # ★ 修正: 角丸(Corner Radius)の値が存在する位置を確実に特定して取得
+                        cr_val = 0.0
+                        if len(parts) >= 7 and is_number(parts[6]):
+                            cr_val = float(parts[6])
+                        elif len(parts) == 6 and is_number(parts[5]):  # Offset等が省略された場合
+                            cr_val = float(parts[5])
+                        elif len(parts) == 4 and is_number(parts[3]):  # Length等も省略された場合
+                            cr_val = float(parts[3])
+
+                        # ★ 最大の修正: 以前漏れていた 'RF' (Rectangular Finger) を対象に追加！
+                        # 角丸が設定されている R, S, RF はすべて「長丸(OF)」に書き換える
+                        if cr_val > 0 and shape_str in ('R', 'S', 'RF'):
+                            shape_str = 'OF'
+                        
+                        # 特殊な表記('RC': Rounded Corner や 'O': Oval)の場合も長丸として統一する
+                        if shape_str in ('RC', 'O'):
+                            shape_str = 'OF'
+
                         pad_dict = {
                             'length': length, 'width': size,
                             'w': size, 'h': length, 'ori': fin_ori, 'shape': shape_str
                         }
-                        target_dict = board.decal_pad_defs[current_decal]['mask_pads'] if parts[0] in ('23', '24', '28') else board.decal_pad_defs[current_decal]['copper_pads']
-                        pin_key = current_pad_pin if current_pad_pin is not None else 0
-                        target_dict[pin_key] = pad_dict
+                        
+                        if parts[0] in ('23', '24', '28'):
+                            board.decal_pad_defs[current_decal]['mask_pads'][current_pad_pin] = pad_dict
+                        else:
+                            existing = board.decal_pad_defs[current_decal]['copper_pads'].get(current_pad_pin)
+                            if not existing or (existing['width'] <= 0 and size > 0):
+                                board.decal_pad_defs[current_decal]['copper_pads'][current_pad_pin] = pad_dict
 
     in_ptype = in_part = in_text = False
     in_attr_block = False
@@ -425,11 +471,13 @@ def parse_asc(asc_content, board):
                 is_top = True
                 for p in parts[5:]:
                     if p == 'M': is_top = False; break
-                    elif p == 'N': is_top = True; break
+                    elif p in ('N', 'U', 'T'): is_top = True; break
 
                 alt_idx = 0
-                if len(parts) > 7 and is_number(parts[7]):
-                    alt_idx = int(parts[7])
+                for p in parts[5:]:
+                    if p.isdigit():
+                        alt_idx = int(p)
+                        break
 
                 decal_name = ptype.split('@')[-1] if '@' in ptype else ptype
                 if decal_name in board.parttype_decals:
@@ -628,24 +676,60 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
         else:
             board.h_cuts = [round(y, 4) for y in sorted(list(set(horiz_lines_y))) if board.min_y + 5.0 < y < board.max_y - 5.0][:expected_vcut_h]
 
-        cut_lines = [LineString([(vx, board.min_y - 2), (vx, board.max_y + 2)]) for vx in board.v_cuts] + \
-                    [LineString([(board.min_x - 2, hy), (board.max_x + 2, hy)]) for hy in board.h_cuts]
-                    
-        polygons = list(polygonize(unary_union(board.outline_lines + cut_lines)))
-        valid_polys = [p for p in polygons if p.area > 0.5]
-        
         expected_total_children = board.panels_x * board.panels_y
-        clusters = []
-        for poly in valid_polys:
-            matched = False
-            for c in clusters:
-                if abs(c['mean'] - poly.area) / c['mean'] < 0.05:
-                    c['polys'].append(poly)
-                    c['mean'] = sum(p.area for p in c['polys']) / len(c['polys'])
-                    matched = True; break
-            if not matched: clusters.append({'mean': poly.area, 'polys': [poly]})
+        
+        def find_candidates(poly_list):
+            # まず厳しい判定(1%の誤差)で探し、見つからなければ緩い判定(5%)で探す安全設計
+            for tolerance in [0.01, 0.05]:
+                clusters = []
+                for poly in poly_list:
+                    matched = False
+                    for c in clusters:
+                        # 面積の誤差判定 (0.01 または 0.05)
+                        if abs(c['mean'] - poly.area) / c['mean'] < tolerance:
+                            c['polys'].append(poly)
+                            c['mean'] = sum(p.area for p in c['polys']) / len(c['polys'])
+                            matched = True; break
+                    if not matched: clusters.append({'mean': poly.area, 'polys': [poly]})
+                
+                candidates = [c for c in clusters if len(c['polys']) == expected_total_children]
+                if candidates:
+                    return candidates # 見つかれば即座に返す
+                    
+            return [] # どちらの精度でも見つからなければ空リストを返す
 
-        candidates = [c for c in clusters if len(c['polys']) == expected_total_children]
+        # 1. まずVカット線を足さずに、外形線のままで抽出を試みる
+        merged_lines_no_cuts = unary_union(board.outline_lines)
+        valid_polys = [p for p in polygonize(merged_lines_no_cuts) if p.area > 0.5]
+        candidates = find_candidates(valid_polys)
+
+        merged_lines_final = merged_lines_no_cuts
+
+        # 2. 見つからなければ、従来の通りVカット線（無限直線）を足して再抽出
+        if not candidates:
+            cut_lines = [LineString([(vx, board.min_y - 2), (vx, board.max_y + 2)]) for vx in board.v_cuts] + \
+                        [LineString([(board.min_x - 2, hy), (board.max_x + 2, hy)]) for hy in board.h_cuts]
+            merged_lines_final = unary_union(board.outline_lines + cut_lines)
+            valid_polys = [p for p in polygonize(merged_lines_final) if p.area > 0.5]
+            candidates = find_candidates(valid_polys)
+
+        board.interpolated_polys = []
+
+        # 3. それでも見つからなければ、0.1mm以下の隙間補間(Auto-Healing)を行う
+        if not candidates:
+            healed_area = merged_lines_final.buffer(0.05, join_style=2).buffer(-0.05, join_style=2)
+            
+            diff_area = healed_area.difference(merged_lines_final.buffer(0.01))
+            if not diff_area.is_empty:
+                if diff_area.geom_type == 'Polygon':
+                    board.interpolated_polys = [diff_area]
+                elif hasattr(diff_area, 'geoms'):
+                    board.interpolated_polys = list(diff_area.geoms)
+
+            if healed_area.geom_type in ('Polygon', 'MultiPolygon'):
+                valid_polys = [p for p in polygonize(healed_area.boundary) if p.area > 0.5]
+                candidates = find_candidates(valid_polys)
+
         if candidates:
             child_cluster = max(candidates, key=lambda c: c['mean'])
             board.child_polys = child_cluster['polys']
@@ -671,7 +755,7 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
                 px1, py1, px2, py2 = cp.bounds
                 cx, cy = (px1 + px2) / 2.0, (py1 + py2) / 2.0
                 centers.append((cx, cy))
-                rel_centroids.append((cp.centroid.x - cx, cp.centroid.y - cy))
+                rel_centroids.append((cp.centroid.x - cx, cy - cy)) # 相対重心計算
             board.child_centers = centers
             board.child_rel_centroids = rel_centroids
 

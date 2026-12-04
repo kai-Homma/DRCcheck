@@ -2,10 +2,56 @@ import streamlit as st
 import pandas as pd
 from collections import defaultdict
 import plotly.graph_objects as go
-from shapely.geometry import Polygon, MultiPolygon, Point
+from shapely.geometry import Polygon, MultiPolygon, Point, box
 from shapely.affinity import translate, rotate
 from shapely.ops import unary_union
+from shapely.strtree import STRtree
 from data_parser import parse_gerber_to_polygons
+
+try:
+    from silk_recognizer import extract_gerber_silk_texts
+except ImportError:
+    from rules.silk_recognizer import extract_gerber_silk_texts
+
+
+def _iter_flat_polygons(geom):
+    """Polygon / MultiPolygon / GeometryCollection から安全に単一Polygonリストを展開"""
+    if geom is None or geom.is_empty:
+        return []
+    if geom.geom_type == 'Polygon':
+        return [geom] if geom.is_valid and geom.area > 0 else []
+    if hasattr(geom, 'geoms'):
+        out = []
+        for g in geom.geoms:
+            out.extend(_iter_flat_polygons(g))
+        return out
+    return []
+
+
+def _get_or_build_gerber_silk_texts(board):
+    """rule_silk 側でキャッシュ済みのガーバー文字認識結果を取得（未実行ならここで生成）"""
+    attr = "_cached_gerber_silk_texts"
+    if hasattr(board, attr):
+        return getattr(board, attr)
+
+    texts = []
+    if getattr(board, 'top_silk_file', None):
+        texts.extend(extract_gerber_silk_texts(
+            board.top_silk_file, layer_code='26',
+            offset_x=board.offset_x, offset_y=board.offset_y,
+            is_mirrored=False,
+            asc_components=board.components, asc_silk_texts=board.silk_texts
+        ))
+    if getattr(board, 'bot_silk_file', None):
+        texts.extend(extract_gerber_silk_texts(
+            board.bot_silk_file, layer_code='29',
+            offset_x=board.offset_x, offset_y=board.offset_y,
+            is_mirrored=True,
+            asc_components=board.components, asc_silk_texts=board.silk_texts
+        ))
+    setattr(board, attr, texts)
+    return texts
+
 
 def _render_rule_results(results_list):
     st.markdown("---")
@@ -28,6 +74,7 @@ def _render_rule_results(results_list):
                     st.markdown(f"- :red[{err}]")
         st.markdown("---")
 
+
 def display_extracted_data(board_data):
     st.header("抽出データ確認")
     st.subheader("基板・面付け情報")
@@ -44,11 +91,11 @@ def display_extracted_data(board_data):
             attrs = row.pop('Attributes', {})
             row.update(attrs)
             comp_list.append(row)
-            
+
         df_comp = pd.DataFrame(comp_list)
         desired_order = [
-            'RefDes', 'PART CODE', 'PART NAME', 'PART DESC', 
-            'Value', 'MAKER', 'SIZE', 'X', 'Y', 'Ori', 
+            'RefDes', 'PART CODE', 'PART NAME', 'PART DESC',
+            'Value', 'MAKER', 'SIZE', 'X', 'Y', 'Ori',
             'Layer', 'REMARK', 'PartType', 'Decal', 'HasSilk'
         ]
         for col in desired_order:
@@ -59,17 +106,16 @@ def display_extracted_data(board_data):
     else:
         st.write("部品データが抽出されていません。")
 
+
 def add_poly_trace(fig, poly, fillcolor, name, line_color, showlegend=True):
-    if not poly or poly.is_empty: return
-    
-    # ★ 高速化: 描画用データのみ、0.01mmの許容誤差で頂点数を劇的に間引く
+    if not poly or poly.is_empty:
+        return
+
     simplified_poly = poly.simplify(0.01, preserve_topology=False)
-    
-    polys = [simplified_poly] if simplified_poly.geom_type == 'Polygon' else (list(simplified_poly.geoms) if hasattr(simplified_poly, 'geoms') else [])
-    
+    polys = _iter_flat_polygons(simplified_poly)
+
     x_all, y_all = [], []
     for p in polys:
-        if p.geom_type != 'Polygon': continue
         x, y = p.exterior.xy
         x_all.extend(list(x) + [None])
         y_all.extend(list(y) + [None])
@@ -77,24 +123,24 @@ def add_poly_trace(fig, poly, fillcolor, name, line_color, showlegend=True):
             x, y = interior.xy
             x_all.extend(list(x) + [None])
             y_all.extend(list(y) + [None])
-            
-    fig.add_trace(go.Scatter(
-        x=x_all, y=y_all, fill='toself', fillcolor=fillcolor,
-        mode='lines', line=dict(color=line_color, width=1),
-        name=name, showlegend=showlegend, hoverinfo='name'
-    ))
+
+    if x_all and y_all:
+        fig.add_trace(go.Scatter(
+            x=x_all, y=y_all, fill='toself', fillcolor=fillcolor,
+            mode='lines', line=dict(color=line_color, width=1),
+            name=name, showlegend=showlegend, hoverinfo='name'
+        ))
+
 
 def add_multi_poly_trace(fig, polys, fillcolor, name, line_color, showlegend=True):
     x_all, y_all = [], []
     for poly in polys:
-        if not poly or poly.is_empty: continue
-        
-        # ★ 高速化: 描画用データのみ頂点数を劇的に間引く
+        if not poly or poly.is_empty:
+            continue
+
         simplified_poly = poly.simplify(0.01, preserve_topology=False)
-        
-        sub_polys = [simplified_poly] if simplified_poly.geom_type == 'Polygon' else (list(simplified_poly.geoms) if hasattr(simplified_poly, 'geoms') else [])
+        sub_polys = _iter_flat_polygons(simplified_poly)
         for p in sub_polys:
-            if p.geom_type != 'Polygon': continue
             x, y = p.exterior.xy
             x_all.extend(list(x) + [None])
             y_all.extend(list(y) + [None])
@@ -102,13 +148,14 @@ def add_multi_poly_trace(fig, polys, fillcolor, name, line_color, showlegend=Tru
                 x, y = interior.xy
                 x_all.extend(list(x) + [None])
                 y_all.extend(list(y) + [None])
-                
+
     if x_all and y_all:
         fig.add_trace(go.Scatter(
             x=x_all, y=y_all, fill='toself', fillcolor=fillcolor,
             mode='lines', line=dict(color=line_color, width=1),
             name=name, showlegend=showlegend, hoverinfo='name'
         ))
+
 
 def display_outline_results(results_list, board):
     st.header("外形チェック")
@@ -127,9 +174,9 @@ def display_outline_results(results_list, board):
     fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.5)', width=1), name='Gerber Lines', hoverinfo='skip'))
 
     for i, vx in enumerate(board.v_cuts):
-        fig.add_trace(go.Scatter(x=[vx, vx], y=[board.min_y - 5, board.max_y + 5], mode='lines', line=dict(color='magenta', width=2, dash='dash'), name='V-cut', showlegend=(i==0 and not board.h_cuts)))
+        fig.add_trace(go.Scatter(x=[vx, vx], y=[board.min_y - 5, board.max_y + 5], mode='lines', line=dict(color='magenta', width=2, dash='dash'), name='V-cut', showlegend=(i == 0 and not board.h_cuts)))
     for i, hy in enumerate(board.h_cuts):
-        fig.add_trace(go.Scatter(x=[board.min_x - 5, board.max_x + 5], y=[hy, hy], mode='lines', line=dict(color='magenta', width=2, dash='dash'), name='V-cut', showlegend=(i==0)))
+        fig.add_trace(go.Scatter(x=[board.min_x - 5, board.max_x + 5], y=[hy, hy], mode='lines', line=dict(color='magenta', width=2, dash='dash'), name='V-cut', showlegend=(i == 0)))
 
     add_multi_poly_trace(fig, board.waste_polys, 'rgba(128, 128, 128, 0.4)', 'Waste', 'rgba(128,128,128,0.8)')
     add_multi_poly_trace(fig, board.slit_polys, 'rgba(255, 165, 0, 0.4)', 'Slit', 'rgba(255,165,0,0.8)')
@@ -152,6 +199,7 @@ def display_outline_results(results_list, board):
     fig.update_layout(xaxis_title="X (mm)", yaxis_title="Y (mm)", yaxis=dict(scaleanchor="x", scaleratio=1), plot_bgcolor='black', paper_bgcolor='black', font=dict(color='white'), height=850, margin=dict(l=0, r=0, t=40, b=0))
     st.plotly_chart(fig, use_container_width=True)
 
+
 def display_placement_results(results_list, board):
     st.header("部品配置チェック")
     if not results_list:
@@ -171,8 +219,10 @@ def display_placement_results(results_list, board):
                 y_lines.extend(list(y) + [None])
             fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.4)', width=1), name='Outline', hoverinfo='skip'))
 
-        for vx in board.v_cuts: fig.add_trace(go.Scatter(x=[vx, vx], y=[board.min_y-5, board.max_y+5], mode='lines', line=dict(color='magenta', width=1.5, dash='dash'), name='V-cut', showlegend=False))
-        for hy in board.h_cuts: fig.add_trace(go.Scatter(x=[board.min_x-5, board.max_x+5], y=[hy, hy], mode='lines', line=dict(color='magenta', width=1.5, dash='dash'), name='V-cut', showlegend=False))
+        for vx in board.v_cuts:
+            fig.add_trace(go.Scatter(x=[vx, vx], y=[board.min_y - 5, board.max_y + 5], mode='lines', line=dict(color='magenta', width=1.5, dash='dash'), name='V-cut', showlegend=False))
+        for hy in board.h_cuts:
+            fig.add_trace(go.Scatter(x=[board.min_x - 5, board.max_x + 5], y=[hy, hy], mode='lines', line=dict(color='magenta', width=1.5, dash='dash'), name='V-cut', showlegend=False))
 
         top_polys = [d['poly'] for d in ctx['panelized_top'].values()]
         bot_polys = [d['poly'] for d in ctx['panelized_bot'].values()]
@@ -181,59 +231,108 @@ def display_placement_results(results_list, board):
 
         all_error_pts = []
         for r in results_list:
-            if r.get('error_pts'): all_error_pts.extend(r['error_pts'])
+            if r.get('error_pts'):
+                all_error_pts.extend(r['error_pts'])
         if all_error_pts:
             fig.add_trace(go.Scatter(x=[p[0] for p in all_error_pts], y=[p[1] for p in all_error_pts], mode='markers', marker=dict(color='gold', size=11, symbol='x', line=dict(width=2, color='gold')), name='Placement Violation', hoverinfo='x+y'))
 
         fig.update_layout(title="Panelized Component Map", xaxis_title="X (mm)", yaxis_title="Y (mm)", yaxis=dict(scaleanchor="x", scaleratio=1), plot_bgcolor='black', paper_bgcolor='black', font=dict(color='white'), height=850, margin=dict(l=0, r=0, t=40, b=0))
         st.plotly_chart(fig, use_container_width=True)
 
-def _generate_text_bounding_box(x, y, ori, text_str, height, hjust, vjust, is_mirrored=False, is_bottom_dip=False):
-    adj_height = max(height - 0.2, 0.1)
-    char_width = adj_height * 0.6
-    width = len(str(text_str)) * char_width
 
-    if is_mirrored:
-        hjust = 'RIGHT' if hjust == 'LEFT' else ('LEFT' if hjust == 'RIGHT' else hjust)
-    if is_bottom_dip:
-        hjust = 'RIGHT' if hjust == 'LEFT' else ('LEFT' if hjust == 'RIGHT' else hjust)
-        vjust = 'DOWN' if vjust == 'UP' else ('UP' if vjust == 'DOWN' else vjust)
+def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
+    # rule_silk でキャッシュ済みのポリゴンがあれば再利用し、二重パースを防止
+    silk_cache_attr = f"_cached_silk_{side.lower()}"
+    mask_cache_attr = f"_cached_mask_{side.lower()}"
 
-    if hjust == 'CENTER': min_x, max_x = x - width / 2.0, x + width / 2.0
-    elif hjust == 'RIGHT': min_x, max_x = x - width, x
-    else: min_x, max_x = x, x + width
+    if hasattr(board, silk_cache_attr):
+        silk_poly = getattr(board, silk_cache_attr)
+    else:
+        silk_poly = translate(parse_gerber_to_polygons(silk_file), xoff=board.offset_x, yoff=board.offset_y) if silk_file else Polygon()
+        setattr(board, silk_cache_attr, silk_poly)
 
-    if vjust == 'CENTER': min_y, max_y = y - adj_height / 2.0, y + adj_height / 2.0
-    elif vjust == 'UP': min_y, max_y = y - adj_height, y
-    else: min_y, max_y = y, y + adj_height
+    if hasattr(board, mask_cache_attr):
+        mask_poly = getattr(board, mask_cache_attr)
+    else:
+        mask_poly = translate(parse_gerber_to_polygons(mask_file), xoff=board.offset_x, yoff=board.offset_y) if mask_file else Polygon()
+        setattr(board, mask_cache_attr, mask_poly)
 
-    base_box = Polygon([(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)]).buffer(0.1)
-    return rotate(base_box, ori, origin=(x, y), use_radians=False)
-
-def _plot_silk_hybrid_view(silk_file, mask_file, side, board, other_err_pts, angle_err_items, pair_err_items=None):
-    silk_poly = translate(parse_gerber_to_polygons(silk_file), xoff=board.offset_x, yoff=board.offset_y)
-    mask_poly = translate(parse_gerber_to_polygons(mask_file), xoff=board.offset_x, yoff=board.offset_y)
-
-    full_interference = silk_poly.intersection(mask_poly)
+    # ★ ガーバー＋ハイブリッドOCRで認識した実測シルク文字データを取得
     target_layer_code = '26' if side == 'Top' else '29'
-    text_polys = []
-    for t in board.silk_texts:
-        if t.get('Layer') == target_layer_code:
-            text_polys.append(_generate_text_bounding_box(t['X'], t['Y'], t['Ori'], t['TextStr'], t['Height'], t['HJust'], t['VJust'], t.get('IsMirrored', False), t.get('IsBottomDIP', False)))
+    gerber_texts = [
+        t for t in _get_or_build_gerber_silk_texts(board)
+        if t.get('Layer') == target_layer_code
+    ]
 
-    combined_text_mask = unary_union(text_polys) if text_polys else Polygon()
+    # 表示用の青枠（ガーバー実測のバウンディングボックス＋外周0.08mmの角丸枠）
+    zone_boxes = []
+    zone_hover_pts_x, zone_hover_pts_y, zone_hover_texts = [], [], []
+    for t in gerber_texts:
+        if 'Bounds' in t:
+            min_x, min_y, max_x, max_y = t['Bounds']
+            zone_boxes.append(box(min_x, min_y, max_x, max_y).buffer(0.08, join_style=1, resolution=4))
+            zone_hover_pts_x.append(t['X'])
+            zone_hover_pts_y.append(t['Y'])
+            zone_hover_texts.append(
+                f"<b>{t['TextStr']}</b> ({t['Type']})<br>角度: {t['Ori']:.1f}° / 線幅: {t['LineWidth']:.2f}mm<br>類似度: {t.get('Score', 1.0):.2f}"
+            )
+
+    # 干渉判定は rule_silk と完全に同一の「ガーバー文字厳密ポリゴン ＋ STRtree」で分類
+    silk_polys = _iter_flat_polygons(silk_poly)
+    mask_polys = _iter_flat_polygons(mask_poly)
+
     text_conflict_x, text_conflict_y = [], []
     line_conflict_x, line_conflict_y = [], []
 
-    if not full_interference.is_empty:
-        geoms = full_interference.geoms if hasattr(full_interference, 'geoms') else [full_interference]
-        for geom in geoms:
-            if geom.geom_type not in ('Polygon', 'MultiPolygon') or geom.area < 0.001: continue
-            cx, cy = geom.centroid.x, geom.centroid.y
-            if not combined_text_mask.is_empty and geom.intersects(combined_text_mask):
-                text_conflict_x.append(cx); text_conflict_y.append(cy)
-            else:
-                line_conflict_x.append(cx); line_conflict_y.append(cy)
+    if silk_polys and mask_polys:
+        mask_tree = STRtree(mask_polys)
+        raw_inter_polys = []
+        for sp in silk_polys:
+            for idx in mask_tree.query(sp, predicate='intersects'):
+                inter = sp.intersection(mask_polys[int(idx)])
+                if not inter.is_empty:
+                    raw_inter_polys.extend(_iter_flat_polygons(inter))
+
+        if raw_inter_polys:
+            merged_inter = unary_union(raw_inter_polys)
+            strict_text_polys = [t['Polygon'].buffer(0.01) for t in gerber_texts if t.get('Polygon') is not None]
+            text_tree = STRtree(strict_text_polys) if strict_text_polys else None
+
+            for geom in _iter_flat_polygons(merged_inter):
+                if geom.area < 0.001:
+                    continue
+                cx, cy = geom.centroid.x, geom.centroid.y
+                if text_tree is not None and len(text_tree.query(geom, predicate='intersects')) > 0:
+                    text_conflict_x.append(cx)
+                    text_conflict_y.append(cy)
+                else:
+                    line_conflict_x.append(cx)
+                    line_conflict_y.append(cy)
+
+    # ルール1〜4, 7〜9 の面別エラー座標・デバッグポリゴンを results_list の layer_data から収集
+    other_err_pts = []
+    angle_err_pts = []
+    pair_err_pts = []
+    extra_debug_polys = []
+
+    for r in (results_list or []):
+        r_name = r.get('name', '')
+        # ルール5・6（レジスト干渉）は上で直接プロット済みなので重複を避ける
+        if r_name.startswith(('5.', '6.')):
+            continue
+        layer_info = r.get('layer_data', {}).get(side, {})
+        pts = layer_info.get('error_pts', [])
+        dps = layer_info.get('debug_polys', [])
+        if dps:
+            extra_debug_polys.extend(dps)
+        if not pts:
+            continue
+        if r_name.startswith('2.'):
+            angle_err_pts.extend(pts)
+        elif 'コンデンサ排他ペア' in r_name:
+            pair_err_pts.extend(pts)
+        else:
+            other_err_pts.extend(pts)
 
     fig = go.Figure()
     if board.outline_lines:
@@ -245,41 +344,59 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, other_err_pts, ang
         fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.3)', width=1), name='Outline', hoverinfo='skip'))
 
     add_poly_trace(fig, silk_poly, 'rgba(200, 200, 200, 0.4)', f'{side} Silk', 'rgba(200, 200, 200, 0.6)')
-    add_poly_trace(fig, mask_poly, 'rgba(0, 150, 0, 0.3)', f'{side} Mask', 'rgba(0, 150, 0, 0.5)')
-    if not combined_text_mask.is_empty: add_poly_trace(fig, combined_text_mask, 'rgba(0, 100, 255, 0.1)', f'{side} Text Zones', 'rgba(0, 150, 255, 0.8)')
+    if not mask_poly.is_empty:
+        add_poly_trace(fig, mask_poly, 'rgba(0, 150, 0, 0.3)', f'{side} Mask', 'rgba(0, 150, 0, 0.5)')
 
-    if text_conflict_x: fig.add_trace(go.Scatter(x=text_conflict_x, y=text_conflict_y, mode='markers', marker=dict(color='red', size=12, symbol='x', line=dict(width=2, color='red')), name='文字被りエラー', hoverinfo='x+y'))
-    if line_conflict_x: fig.add_trace(go.Scatter(x=line_conflict_x, y=line_conflict_y, mode='markers', marker=dict(color='orange', size=10, symbol='triangle-up', line=dict(width=1, color='orange')), name='外形線等の干渉', hoverinfo='x+y'))
-    
-    if angle_err_items:
-        fig.add_trace(go.Scatter(x=[item['x'] for item in angle_err_items], y=[item['y'] for item in angle_err_items], mode='markers+text', text=[item['text'] for item in angle_err_items], textposition="top center", textfont=dict(color='cyan', size=11), marker=dict(color='cyan', size=12, symbol='diamond', line=dict(width=2, color='white')), name='角度異常文字', hoverinfo='text', hovertext=[f"<b>{item['text']}</b><br>角度: {item['ori']:.1f}度<br>内容: {item['issue']}" for item in angle_err_items]))
-    if other_err_pts: fig.add_trace(go.Scatter(x=[p[0] for p in other_err_pts], y=[p[1] for p in other_err_pts], mode='markers', marker=dict(color='yellow', size=12, symbol='circle-open', line=dict(width=3, color='yellow')), name='シルク抜け/線幅異常', hoverinfo='x+y'))
-    if pair_err_items: fig.add_trace(go.Scatter(x=[item['x'] for item in pair_err_items], y=[item['y'] for item in pair_err_items], mode='markers', marker=dict(color='magenta', size=14, symbol='square-open', line=dict(width=3, color='magenta')), name='C**/C**S シルク囲み不足', hoverinfo='text', hovertext=[item['text'] for item in pair_err_items]))
+    # ★ ガーバー実測の文字ゾーン（青枠）を描画
+    if zone_boxes:
+        add_multi_poly_trace(fig, zone_boxes, 'rgba(0, 100, 255, 0.12)', f'{side} Gerber Text Zones', 'rgba(0, 150, 255, 0.85)')
+        fig.add_trace(go.Scatter(
+            x=zone_hover_pts_x, y=zone_hover_pts_y, mode='markers',
+            marker=dict(size=8, color='rgba(0, 150, 255, 0.01)'),
+            name=f'{side} 認識テキスト情報', showlegend=False,
+            hoverinfo='text', hovertext=zone_hover_texts
+        ))
 
-    fig.update_layout(title=f"{side} Layer Interference", xaxis_title="X (mm)", yaxis_title="Y (mm)", yaxis=dict(scaleanchor="x", scaleratio=1), plot_bgcolor='black', paper_bgcolor='black', font=dict(color='white'), height=800, margin=dict(l=0, r=0, t=40, b=0))
+    if extra_debug_polys:
+        add_multi_poly_trace(fig, extra_debug_polys, 'rgba(255, 0, 255, 0.2)', 'ルール違反ハイライト', 'magenta')
+
+    if text_conflict_x:
+        fig.add_trace(go.Scatter(x=text_conflict_x, y=text_conflict_y, mode='markers', marker=dict(color='red', size=12, symbol='x', line=dict(width=2, color='red')), name='文字被りエラー', hoverinfo='x+y'))
+    if line_conflict_x:
+        fig.add_trace(go.Scatter(x=line_conflict_x, y=line_conflict_y, mode='markers', marker=dict(color='orange', size=10, symbol='triangle-up', line=dict(width=1, color='orange')), name='外形線等の干渉', hoverinfo='x+y'))
+
+    if angle_err_pts:
+        fig.add_trace(go.Scatter(x=[p[0] for p in angle_err_pts], y=[p[1] for p in angle_err_pts], mode='markers', marker=dict(color='cyan', size=12, symbol='diamond', line=dict(width=2, color='white')), name='角度異常文字', hoverinfo='x+y'))
+    if other_err_pts:
+        fig.add_trace(go.Scatter(x=[p[0] for p in other_err_pts], y=[p[1] for p in other_err_pts], mode='markers', marker=dict(color='yellow', size=12, symbol='circle-open', line=dict(width=3, color='yellow')), name='シルク抜け/線幅/ロゴ異常', hoverinfo='x+y'))
+    if pair_err_pts:
+        fig.add_trace(go.Scatter(x=[p[0] for p in pair_err_pts], y=[p[1] for p in pair_err_pts], mode='markers', marker=dict(color='magenta', size=14, symbol='square-open', line=dict(width=3, color='magenta')), name='C**/C**S シルク囲み不足', hoverinfo='x+y'))
+
+    fig.update_layout(title=f"{side} Layer Interference (Gerber OCR Master)", xaxis_title="X (mm)", yaxis_title="Y (mm)", yaxis=dict(scaleanchor="x", scaleratio=1), plot_bgcolor='black', paper_bgcolor='black', font=dict(color='white'), height=800, margin=dict(l=0, r=0, t=40, b=0))
     st.plotly_chart(fig, use_container_width=True)
+
 
 def display_silk_results(results_list, board):
     st.header("シルクチェック")
-    if not results_list: return
+    if not results_list:
+        return
     _render_rule_results(results_list)
-    
+
     st.subheader("シルク・レジスト開口干渉 ＆ エラービューワー")
-    
-    # ★ 改善: カラム(横並び)からタブ(Top/Bottom)に変更
+
     tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
-    
+
     with tab_top:
-        if board.top_silk_file and board.top_mask_file: 
-            _plot_silk_hybrid_view(board.top_silk_file, board.top_mask_file, "Top", board, [], [])
+        if board.top_silk_file:
+            _plot_silk_hybrid_view(board.top_silk_file, board.top_mask_file, "Top", board, results_list)
         else:
-            st.info("Top面のシルクまたはレジストデータがありません。")
-            
+            st.info("Top面のシルクデータがありません。")
+
     with tab_bot:
-        if board.bot_silk_file and board.bot_mask_file: 
-            _plot_silk_hybrid_view(board.bot_silk_file, board.bot_mask_file, "Bottom", board, [], [])
+        if board.bot_silk_file:
+            _plot_silk_hybrid_view(board.bot_silk_file, board.bot_mask_file, "Bottom", board, results_list)
         else:
-            st.info("Bottom面のシルクまたはレジストデータがありません。")
+            st.info("Bottom面のシルクデータがありません。")
 
 
 def display_mask_results(results_list, board):
@@ -292,7 +409,6 @@ def display_mask_results(results_list, board):
     from rules.rule_mask import _get_cached_mm_polys, _extract_smd_pads_for_layer
 
     def _plot_mask_layer(side):
-        # --- (_plot_mask_layer の中身は今まで通り変更なしのため省略せずにそのまま残してください) ---
         mm_file = board.top_mm_file if side == 'Top' else board.bot_mm_file
         if not mm_file:
             st.info(f"{side}面のメタルマスクがありません。")
@@ -317,10 +433,10 @@ def display_mask_results(results_list, board):
             offsets = [(cp.centroid.x - bcx, cp.centroid.y - bcy) for cp in board.child_polys]
 
             clip_area = base_poly.buffer(1.0)
-            
+
             inside_pads = [p['poly'] for p in pads if p['poly'].intersects(clip_area)]
             inside_mm = pads_poly.intersection(clip_area)
-            
+
             outside_pads = [p['poly'] for p in pads if not p['poly'].intersects(clip_area)]
             outside_mm = pads_poly.difference(clip_area)
 
@@ -329,7 +445,7 @@ def display_mask_results(results_list, board):
                     all_pad_polys.append(translate(p_geom, xoff=dx, yoff=dy))
                 if not inside_mm.is_empty:
                     all_mm_polys.append(translate(inside_mm, xoff=dx, yoff=dy))
-            
+
             for p_geom in outside_pads:
                 all_pad_polys.append(p_geom)
             if not outside_mm.is_empty:
@@ -356,20 +472,18 @@ def display_mask_results(results_list, board):
 
         debug_polys_all = []
         err_xs, err_ys, err_texts = [], [], []
-        
+
         for r in results_list:
-            # ★ 新しい layer_data 構造から該当レイヤーの情報を取得する
             layer_info = r.get('layer_data', {}).get(side, {})
-            
+
             dps = layer_info.get('debug_polys', [])
             if dps:
                 debug_polys_all.extend(dps)
-                
+
             pts = layer_info.get('error_pts', [])
             all_errs = r.get('errors', [])
             side_prefix = f"【{side}面】"
-            
-            # 該当する面のテキストだけを抽出して座標と結びつける
+
             if pts:
                 side_errs = [e for e in all_errs if side_prefix in e]
                 if len(pts) == len(side_errs):
@@ -396,27 +510,27 @@ def display_mask_results(results_list, board):
         st.plotly_chart(fig, use_container_width=True)
 
     st.subheader("レジスト開口 ＆ メタルマスク照合ビューワー")
-    
-    # ★ 改善: カラム(横並び)からタブ(Top/Bottom)に変更
+
     tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
-    
+
     with tab_top:
         _plot_mask_layer("Top")
-        
+
     with tab_bot:
         _plot_mask_layer("Bottom")
 
+
 def display_pattern_results(results_list, board):
     st.header("パターンチェック結果")
-    if not results_list: return
+    if not results_list:
+        return
     _render_rule_results(results_list)
 
     tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
     for side, tab in zip(["Top", "Bottom"], [tab_top, tab_bot]):
         with tab:
             fig = go.Figure()
-            
-            # 外形線の描画
+
             if board.outline_lines:
                 x_lines, y_lines = [], []
                 for line in board.outline_lines:
@@ -424,36 +538,29 @@ def display_pattern_results(results_list, board):
                     x_lines.extend(list(x) + [None])
                     y_lines.extend(list(y) + [None])
                 fig.add_trace(go.Scatter(
-                    x=x_lines, y=y_lines, mode='lines', 
-                    line=dict(color='rgba(255,255,255,0.4)', width=1), 
+                    x=x_lines, y=y_lines, mode='lines',
+                    line=dict(color='rgba(255,255,255,0.4)', width=1),
                     name='Outline', hoverinfo='skip'
                 ))
-            
-            # パターンの描画
+
             pt_poly = getattr(board, f"_cached_pt_{side.lower()}", None)
             if pt_poly and not pt_poly.is_empty:
                 add_poly_trace(fig, pt_poly, 'rgba(210, 105, 30, 0.5)', f'{side} Pattern', 'rgba(210, 105, 30, 0.8)')
 
             debug_polys_all = []
             err_xs, err_ys, err_texts = [], [], []
-            
+
             for r in results_list:
-                # ★ 新規追加した layer_data から面ごとの情報を取得して描画する
                 layer_info = r.get('layer_data', {}).get(side, {})
-                
-                # デバッグポリゴンの抽出
+
                 dps = layer_info.get('debug_polys', [])
                 if dps:
                     debug_polys_all.extend(dps)
-                
-                # エラー座標とテキストの抽出
+
                 pts = layer_info.get('error_pts', [])
-                # errorsは全体のリストなので、sideに合致するテキストだけを抽出する
                 all_errs = r.get('errors', [])
                 side_prefix = f"【{side}面】"
-                
-                # エラー座標とテキストは基本1対1で格納されている前提
-                # ただしVカットエラーのように座標を出さない(空)設定もあるため調整
+
                 if pts and len(pts) == len([e for e in all_errs if side_prefix in e]):
                     side_errs = [e for e in all_errs if side_prefix in e]
                     for pt, txt in zip(pts, side_errs):
@@ -461,30 +568,27 @@ def display_pattern_results(results_list, board):
                         err_ys.append(pt[1])
                         err_texts.append(txt)
                 elif pts:
-                    # テキストと座標の数が一致しない場合のフェイルセーフ
                     for pt in pts:
                         err_xs.append(pt[0])
                         err_ys.append(pt[1])
                         err_texts.append(f"{side}面エラー (詳細: 画面上のテキスト参照)")
 
-            # デバッグ領域(ピンク)の描画
             if debug_polys_all:
                 add_multi_poly_trace(fig, debug_polys_all, 'rgba(255, 0, 255, 0.4)', '判定領域 (デバッグ用)', 'magenta')
 
-            # エラーマーカー(×)の描画
             if err_xs:
                 fig.add_trace(go.Scatter(
-                    x=err_xs, y=err_ys, mode='markers', 
-                    marker=dict(color='red', size=14, symbol='x', line=dict(width=3, color='red')), 
+                    x=err_xs, y=err_ys, mode='markers',
+                    marker=dict(color='red', size=14, symbol='x', line=dict(width=3, color='red')),
                     name='パターンエラー', hoverinfo='text', hovertext=err_texts
                 ))
 
             fig.update_layout(
-                title=f"{side} Pattern Map & Error Viewer", 
-                xaxis_title="X (mm)", yaxis_title="Y (mm)", 
-                yaxis=dict(scaleanchor="x", scaleratio=1), 
-                plot_bgcolor='black', paper_bgcolor='black', 
-                font=dict(color='white'), height=800, 
+                title=f"{side} Pattern Map & Error Viewer",
+                xaxis_title="X (mm)", yaxis_title="Y (mm)",
+                yaxis=dict(scaleanchor="x", scaleratio=1),
+                plot_bgcolor='black', paper_bgcolor='black',
+                font=dict(color='white'), height=800,
                 margin=dict(l=0, r=0, t=30, b=0)
             )
             st.plotly_chart(fig, use_container_width=True)
