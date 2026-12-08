@@ -1,6 +1,8 @@
 import streamlit as st
 import pandas as pd
 
+from gerber_viewer import display_gerber_overlay_diff
+
 from history_manager import (
     HistoryManager,
     JUDGMENT_LABELS,
@@ -383,7 +385,11 @@ cat_labels = {
 available_cats = [c for c in cat_labels if c in drc_results] or list(drc_results.keys())
 
 if available_cats:
-    sub_tabs = st.tabs([cat_labels.get(c, c) for c in available_cats])
+    tab_titles = [cat_labels.get(c, c) for c in available_cats] + ["ガーバー差分比較"]
+    all_tabs = st.tabs(tab_titles)
+    sub_tabs = all_tabs[:-1]
+    tab_diff = all_tabs[-1]
+
     for tab_ui, cat_key in zip(sub_tabs, available_cats):
         with tab_ui:
             matched_fig_keys = [
@@ -448,3 +454,5 @@ if available_cats:
                                 )
                                 st.toast("判定ラベルを保存しました")
                                 st.rerun()
+    with tab_diff:
+        display_gerber_overlay_diff(hm, selected_job_id, structured)

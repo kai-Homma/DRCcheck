@@ -8,6 +8,7 @@ from rules.rule_placement import run_all_placement_rules
 from rules.rule_silk import run_all_silk_rules
 from rules.rule_mask import run_all_mask_rules
 from rules.rule_pattern import run_all_pattern_rules
+from gerber_viewer import display_gerber_viewer
 
 from viewer import (
     display_extracted_data,
@@ -228,6 +229,7 @@ TAB_LABELS = [
     "シルクチェック",
     "メタルマスクチェック",
     "パターンチェック",
+    "ガーバービューワー",
     "結果確認・保存",
 ]
 
@@ -470,6 +472,7 @@ if st.session_state.get("trigger_new_run"):
             tab_silk,
             tab_mask,
             tab_pattern,
+            tab_gerber,
             tab_confirm,
         ) = st.tabs(TAB_LABELS)
 
@@ -523,6 +526,9 @@ if st.session_state.get("trigger_new_run"):
             "detected_layer_count": detected_layer_count,
         }
 
+        with tab_gerber:
+            display_gerber_viewer(board_data, files_snap)
+
         with tab_confirm:
             _render_result_confirmation_and_save_tab(st.session_state["inspection_cache"])
 
@@ -540,6 +546,7 @@ elif "inspection_cache" in st.session_state:
         tab_silk,
         tab_mask,
         tab_pattern,
+        tab_gerber,
         tab_confirm,
     ) = st.tabs(TAB_LABELS)
 
@@ -555,6 +562,8 @@ elif "inspection_cache" in st.session_state:
         display_mask_results(res_map["mask"], board_data)
     with tab_pattern:
         display_pattern_results(res_map["pattern"], board_data)
+    with tab_gerber:
+        display_gerber_viewer(board_data, cache["files_snapshot"])
     with tab_confirm:
         _render_result_confirmation_and_save_tab(cache)
 
