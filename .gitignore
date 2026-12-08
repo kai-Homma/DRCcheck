@@ -1,5 +1,6 @@
 # Pythonキャッシュ
 __pycache__/
+data_store/
 *.py[cod]
 *$py.class
 

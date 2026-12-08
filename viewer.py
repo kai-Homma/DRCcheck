@@ -14,6 +14,17 @@ except ImportError:
     from rules.silk_recognizer import extract_gerber_silk_texts
 
 
+_COMMON_LEGEND_LAYOUT = dict(
+    orientation="h",
+    yanchor="bottom",
+    y=1.02,
+    xanchor="left",
+    x=0,
+    font=dict(size=11),
+    bgcolor="rgba(0,0,0,0)",
+)
+
+
 def _iter_flat_polygons(geom):
     """Polygon / MultiPolygon / GeometryCollection から安全に単一Polygonリストを展開"""
     if geom is None or geom.is_empty:
@@ -201,13 +212,14 @@ def display_outline_results(results_list, board):
         yaxis=dict(scaleanchor="x", scaleratio=1),
         plot_bgcolor='black', paper_bgcolor='black',
         font=dict(color='white'), height=850,
-        margin=dict(l=0, r=0, t=40, b=0),
-        dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
+        margin=dict(l=0, r=0, t=60, b=0),
+        dragmode='pan',
+        legend=_COMMON_LEGEND_LAYOUT
     )
     st.plotly_chart(
         fig,
         use_container_width=True,
-        config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+        config={'scrollZoom': True, 'displaylogo': False}
     )
 
 
@@ -240,7 +252,6 @@ def display_placement_results(results_list, board):
         add_multi_poly_trace(fig, top_polys, 'rgba(255, 69, 0, 0.4)', 'Top Layer Parts', 'rgba(255, 69, 0, 0.8)')
         add_multi_poly_trace(fig, bot_polys, 'rgba(30, 144, 255, 0.4)', 'Bottom Layer Parts', 'rgba(30, 144, 255, 0.8)')
 
-        all_error_pts = []
         coord_msgs = defaultdict(list)
         for r in results_list:
             pts = r.get('error_pts', [])
@@ -281,30 +292,24 @@ def display_placement_results(results_list, board):
                 hoverinfo='text',
                 hovertext=hover_texts
             ))
-            
-        # for r in results_list:
-        #     if r.get('error_pts'):
-        #         all_error_pts.extend(r['error_pts'])
-        # if all_error_pts:
-        #     fig.add_trace(go.Scatter(x=[p[0] for p in all_error_pts], y=[p[1] for p in all_error_pts], mode='markers', marker=dict(color='gold', size=11, symbol='x', line=dict(width=2, color='gold')), name='Placement Violation', hoverinfo='x+y'))
 
         fig.update_layout(
             xaxis_title="X (mm)", yaxis_title="Y (mm)",
             yaxis=dict(scaleanchor="x", scaleratio=1),
             plot_bgcolor='black', paper_bgcolor='black',
             font=dict(color='white'), height=850,
-            margin=dict(l=0, r=0, t=40, b=0),
-            dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
+            margin=dict(l=0, r=0, t=60, b=0),
+            dragmode='pan',
+            legend=_COMMON_LEGEND_LAYOUT
         )
         st.plotly_chart(
             fig,
             use_container_width=True,
-            config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+            config={'scrollZoom': True, 'displaylogo': False}
         )
 
 
 def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
-    # rule_silk でキャッシュ済みのポリゴンがあれば再利用し、二重パースを防止
     silk_cache_attr = f"_cached_silk_{side.lower()}"
     mask_cache_attr = f"_cached_mask_{side.lower()}"
 
@@ -320,14 +325,12 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
         mask_poly = translate(parse_gerber_to_polygons(mask_file), xoff=board.offset_x, yoff=board.offset_y) if mask_file else Polygon()
         setattr(board, mask_cache_attr, mask_poly)
 
-    # ★ ガーバー＋ハイブリッドOCRで認識した実測シルク文字データを取得
     target_layer_code = '26' if side == 'Top' else '29'
     gerber_texts = [
         t for t in _get_or_build_gerber_silk_texts(board)
         if t.get('Layer') == target_layer_code
     ]
 
-    # 表示用の青枠（ガーバー実測のバウンディングボックス＋外周0.08mmの角丸枠）
     zone_boxes = []
     zone_hover_pts_x, zone_hover_pts_y, zone_hover_texts = [], [], []
     for t in gerber_texts:
@@ -340,7 +343,6 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
                 f"<b>{t['TextStr']}</b> ({t['Type']})<br>角度: {t['Ori']:.1f}° / 線幅: {t['LineWidth']:.2f}mm<br>類似度: {t.get('Score', 1.0):.2f}"
             )
 
-    # 干渉判定は rule_silk と完全に同一の「ガーバー文字厳密ポリゴン ＋ STRtree」で分類
     silk_polys = _iter_flat_polygons(silk_poly)
     mask_polys = _iter_flat_polygons(mask_poly)
 
@@ -372,7 +374,6 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
                     line_conflict_x.append(cx)
                     line_conflict_y.append(cy)
 
-    # ルール1〜4, 7〜9 の面別エラー座標・デバッグポリゴンを results_list の layer_data から収集
     other_err_pts = []
     angle_err_pts = []
     pair_err_pts = []
@@ -380,7 +381,6 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
 
     for r in (results_list or []):
         r_name = r.get('name', '')
-        # ルール5・6（レジスト干渉）は上で直接プロット済みなので重複を避ける
         if r_name.startswith(('5.', '6.')):
             continue
         layer_info = r.get('layer_data', {}).get(side, {})
@@ -410,7 +410,6 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
     if not mask_poly.is_empty:
         add_poly_trace(fig, mask_poly, 'rgba(0, 150, 0, 0.3)', f'{side} Mask', 'rgba(0, 150, 0, 0.5)')
 
-    # ★ ガーバー実測の文字ゾーン（青枠）を描画
     if zone_boxes:
         add_multi_poly_trace(fig, zone_boxes, 'rgba(0, 100, 255, 0.12)', f'{side} Gerber Text Zones', 'rgba(0, 150, 255, 0.85)')
         fig.add_trace(go.Scatter(
@@ -440,13 +439,14 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
         yaxis=dict(scaleanchor="x", scaleratio=1),
         plot_bgcolor='black', paper_bgcolor='black',
         font=dict(color='white'), height=850,
-        margin=dict(l=0, r=0, t=40, b=0),
-        dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
+        margin=dict(l=0, r=0, t=60, b=0),
+        dragmode='pan',
+        legend=_COMMON_LEGEND_LAYOUT
     )
     st.plotly_chart(
         fig,
         use_container_width=True,
-        config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+        config={'scrollZoom': True, 'displaylogo': False}
     )
 
 
@@ -487,6 +487,18 @@ def display_mask_results(results_list, board):
         if not mm_file:
             st.info(f"{side}面のメタルマスクがありません。")
             return
+
+        # ガーバーのレジストデータ（キャッシュがあれば再利用）
+        mask_file = board.top_mask_file if side == 'Top' else board.bot_mask_file
+        mask_cache_attr = f"_cached_mask_{side.lower()}"
+        if hasattr(board, mask_cache_attr):
+            resist_gerber_poly = getattr(board, mask_cache_attr)
+        else:
+            resist_gerber_poly = (
+                translate(parse_gerber_to_polygons(mask_file), xoff=board.offset_x, yoff=board.offset_y)
+                if mask_file else Polygon()
+            )
+            setattr(board, mask_cache_attr, resist_gerber_poly)
 
         pads_poly, frames_poly = _get_cached_mm_polys(board, side)
         pads = _extract_smd_pads_for_layer(board, side)
@@ -541,7 +553,12 @@ def display_mask_results(results_list, board):
                 y_lines.extend(list(y) + [None])
             fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.3)', width=1), name='Outline', hoverinfo='skip'))
 
-        add_multi_poly_trace(fig, all_pad_polys, 'rgba(0, 200, 255, 0.2)', f'{side} Resist Opening', 'rgba(0, 200, 255, 0.7)')
+        # ★ 追加: ガーバーのレジストデータ全体（緑色）
+        if resist_gerber_poly and not resist_gerber_poly.is_empty:
+            add_poly_trace(fig, resist_gerber_poly, 'rgba(0, 160, 0, 0.28)', f'{side} Solder Mask (Gerber)', 'rgba(0, 210, 0, 0.65)')
+
+        # 認識済みSMDパッド（水色枠）とメタルマスク開口（白）
+        add_multi_poly_trace(fig, all_pad_polys, 'rgba(0, 200, 255, 0.2)', f'{side} SMD Pad (Detected)', 'rgba(0, 200, 255, 0.7)')
         add_multi_poly_trace(fig, all_mm_polys, 'rgba(220, 220, 220, 0.5)', f'{side} Paste Mask Raw/Panel', 'rgba(255, 255, 255, 0.9)')
 
         debug_polys_all = []
@@ -585,15 +602,15 @@ def display_mask_results(results_list, board):
             yaxis=dict(scaleanchor="x", scaleratio=1),
             plot_bgcolor='black', paper_bgcolor='black',
             font=dict(color='white'), height=850,
-            margin=dict(l=0, r=0, t=40, b=0),
-            dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
+            margin=dict(l=0, r=0, t=60, b=0),
+            dragmode='pan',
+            legend=_COMMON_LEGEND_LAYOUT
         )
         st.plotly_chart(
             fig,
             use_container_width=True,
-            config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+            config={'scrollZoom': True, 'displaylogo': False}
         )
-        
 
     st.subheader("レジスト開口 ＆ メタルマスク照合ビューワー")
 
@@ -674,12 +691,12 @@ def display_pattern_results(results_list, board):
                 yaxis=dict(scaleanchor="x", scaleratio=1),
                 plot_bgcolor='black', paper_bgcolor='black',
                 font=dict(color='white'), height=850,
-                margin=dict(l=0, r=0, t=40, b=0),
-                dragmode='pan'  # ★ 追加: 左ドラッグで移動（パン）
+                margin=dict(l=0, r=0, t=60, b=0),
+                dragmode='pan',
+                legend=_COMMON_LEGEND_LAYOUT
             )
             st.plotly_chart(
                 fig,
                 use_container_width=True,
-                config={'scrollZoom': True, 'displaylogo': False}  # ★ 追加: ホイールで拡大縮小
+                config={'scrollZoom': True, 'displaylogo': False}
             )
-            
