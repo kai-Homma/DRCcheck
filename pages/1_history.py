@@ -1,14 +1,14 @@
 import streamlit as st
 import pandas as pd
 
-from gerber_viewer import display_gerber_overlay_diff
-
 from history_manager import (
     HistoryManager,
     JUDGMENT_LABELS,
     apply_common_sidebar_style_and_nav,
     increment_revision,
 )
+from gerber_viewer import display_gerber_overlay_diff
+from assembly_dxf import display_assembly_dxf_tab
 
 st.set_page_config(layout="wide", page_title="DRCチェッカー - 履歴")
 
@@ -197,7 +197,6 @@ if st.session_state["hist_view_mode"] == "list":
         st.session_state["_table_key_ver"] += 1
         st.rerun()
 
-    # 古いStreamlit向けのフォールバック（行クリック非対応時のみ表示）
     if not selection_supported:
         label_map = {
             j["job_id"]: (
@@ -233,7 +232,6 @@ if not selected_job_id:
     st.session_state["hist_view_mode"] = "list"
     st.rerun()
 
-# URLクエリパラメータを更新（ブラウザURLをそのままコピーして社内共有可能）
 if hasattr(st, "query_params"):
     st.query_params["job_id"] = selected_job_id
     st.session_state["_synced_url_jid"] = selected_job_id
@@ -323,7 +321,7 @@ st.markdown(
     f"**集計**: PASS `{summary.get('pass_count', 0)}` / FAIL `{summary.get('fail_count', 0)}` / SKIP `{summary.get('skip_count', 0)}`"
 )
 
-# 同一基板型番のバージョン変遷タイムライン（図面を上に寄せるためデフォルト折りたたみ）
+# 同一基板型番のバージョン変遷タイムライン
 rev_history = hm.get_revision_history(cur_board_code) if cur_board_code else []
 if len(rev_history) >= 1:
     with st.expander(
@@ -368,7 +366,7 @@ if len(rev_history) >= 1:
                         st.rerun()
 
 # =========================================================
-# 保存済み Plotly 図面ビューワー（表裏タブ切り替え対応） & エラー別レビュー判定UI
+# 保存済み Plotly 図面・エラーレビュー・ガーバー差分比較・実装図作成タブ
 # =========================================================
 saved_figs = hm.load_plotly_figs(selected_job_id)
 drc_results = structured.get("drc_results", {})
@@ -384,75 +382,79 @@ cat_labels = {
 }
 available_cats = [c for c in cat_labels if c in drc_results] or list(drc_results.keys())
 
-if available_cats:
-    tab_titles = [cat_labels.get(c, c) for c in available_cats] + ["ガーバー差分比較"]
-    all_tabs = st.tabs(tab_titles)
-    sub_tabs = all_tabs[:-1]
-    tab_diff = all_tabs[-1]
+tab_titles = [cat_labels.get(c, c) for c in available_cats] + ["ガーバー差分比較", "実装図作成"]
+all_tabs = st.tabs(tab_titles)
+sub_tabs = all_tabs[:-2]
+tab_diff = all_tabs[-2]
+tab_assy = all_tabs[-1]
 
-    for tab_ui, cat_key in zip(sub_tabs, available_cats):
-        with tab_ui:
-            matched_fig_keys = [
-                k for k in saved_figs.keys() if k == cat_key or k.startswith(f"{cat_key}_")
+for tab_ui, cat_key in zip(sub_tabs, available_cats):
+    with tab_ui:
+        matched_fig_keys = [
+            k for k in saved_figs.keys() if k == cat_key or k.startswith(f"{cat_key}_")
+        ]
+
+        if len(matched_fig_keys) >= 2:
+            side_titles = ["Top面 マップ", "Bottom面 マップ"]
+            fig_tab_labels = [
+                side_titles[i] if i < len(side_titles) else f"マップ {i + 1}"
+                for i in range(len(matched_fig_keys))
             ]
+            fig_tabs = st.tabs(fig_tab_labels)
+            for f_tab, fk in zip(fig_tabs, matched_fig_keys):
+                with f_tab:
+                    _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
+        elif len(matched_fig_keys) == 1:
+            fk = matched_fig_keys[0]
+            _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
 
-            if len(matched_fig_keys) >= 2:
-                side_titles = ["Top面 マップ", "Bottom面 マップ"]
-                fig_tab_labels = [
-                    side_titles[i] if i < len(side_titles) else f"マップ {i + 1}"
-                    for i in range(len(matched_fig_keys))
-                ]
-                fig_tabs = st.tabs(fig_tab_labels)
-                for f_tab, fk in zip(fig_tabs, matched_fig_keys):
-                    with f_tab:
-                        _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
-            elif len(matched_fig_keys) == 1:
-                fk = matched_fig_keys[0]
-                _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
+        for rule in drc_results.get(cat_key, []):
+            st_badge = {"PASS": "✅", "FAIL": "❌", "SKIP": "⏭️"}.get(rule.get("status"), "ℹ️")
+            with st.expander(
+                f"{st_badge} {rule.get('name')} — {rule.get('summary')}",
+                expanded=(rule.get("status") == "FAIL"),
+            ):
+                errs = rule.get("errors") or []
+                if not errs:
+                    st.write("違反項目はありません。")
+                for idx, err_text in enumerate(errs):
+                    fb = fb_lookup.get((cat_key, rule.get("name", ""), idx))
+                    if not fb:
+                        st.write(f"- {err_text}")
+                        continue
 
-            for rule in drc_results.get(cat_key, []):
-                st_badge = {"PASS": "✅", "FAIL": "❌", "SKIP": "⏭️"}.get(rule.get("status"), "ℹ️")
-                with st.expander(
-                    f"{st_badge} {rule.get('name')} — {rule.get('summary')}",
-                    expanded=(rule.get("status") == "FAIL"),
-                ):
-                    errs = rule.get("errors") or []
-                    if not errs:
-                        st.write("違反項目はありません。")
-                    for idx, err_text in enumerate(errs):
-                        fb = fb_lookup.get((cat_key, rule.get("name", ""), idx))
-                        if not fb:
-                            st.write(f"- {err_text}")
-                            continue
-
-                        c_msg, c_judg, c_comm, c_btn = st.columns([3.5, 1.5, 2.0, 0.8])
-                        with c_msg:
-                            st.markdown(f"**[{idx+1}]** {err_text}")
-                        with c_judg:
-                            opts = list(JUDGMENT_LABELS.keys())
-                            cur_j = fb["judgment"] if fb["judgment"] in opts else "UNREVIEWED"
-                            new_j = st.selectbox(
-                                "判定",
-                                options=opts,
-                                index=opts.index(cur_j),
-                                format_func=lambda k: JUDGMENT_LABELS[k],
-                                key=f"fb_j_{fb['id']}",
-                                label_visibility="collapsed",
+                    c_msg, c_judg, c_comm, c_btn = st.columns([3.5, 1.5, 2.0, 0.8])
+                    with c_msg:
+                        st.markdown(f"**[{idx+1}]** {err_text}")
+                    with c_judg:
+                        opts = list(JUDGMENT_LABELS.keys())
+                        cur_j = fb["judgment"] if fb["judgment"] in opts else "UNREVIEWED"
+                        new_j = st.selectbox(
+                            "判定",
+                            options=opts,
+                            index=opts.index(cur_j),
+                            format_func=lambda k: JUDGMENT_LABELS[k],
+                            key=f"fb_j_{fb['id']}",
+                            label_visibility="collapsed",
+                        )
+                    with c_comm:
+                        new_c = st.text_input(
+                            "コメント",
+                            value=fb["comment"],
+                            placeholder="判定理由・対策メモ",
+                            key=f"fb_c_{fb['id']}",
+                            label_visibility="collapsed",
+                        )
+                    with c_btn:
+                        if st.button("保存", key=f"fb_save_{fb['id']}"):
+                            hm.update_error_feedback(
+                                fb["id"], new_j, reviewer=reviewer_name, comment=new_c
                             )
-                        with c_comm:
-                            new_c = st.text_input(
-                                "コメント",
-                                value=fb["comment"],
-                                placeholder="判定理由・対策メモ",
-                                key=f"fb_c_{fb['id']}",
-                                label_visibility="collapsed",
-                            )
-                        with c_btn:
-                            if st.button("保存", key=f"fb_save_{fb['id']}"):
-                                hm.update_error_feedback(
-                                    fb["id"], new_j, reviewer=reviewer_name, comment=new_c
-                                )
-                                st.toast("判定ラベルを保存しました")
-                                st.rerun()
-    with tab_diff:
-        display_gerber_overlay_diff(hm, selected_job_id, structured)
+                            st.toast("判定ラベルを保存しました")
+                            st.rerun()
+
+with tab_diff:
+    display_gerber_overlay_diff(hm, selected_job_id, structured)
+
+with tab_assy:
+    display_assembly_dxf_tab(hm, selected_job_id, structured)
