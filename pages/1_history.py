@@ -4,29 +4,22 @@ import pandas as pd
 from history_manager import (
     HistoryManager,
     JUDGMENT_LABELS,
-    apply_common_sidebar_style_and_nav,
+    UNIFIED_MAP_HEIGHT,
+    UNIFIED_PANE_RATIO,
+    render_top_nav_header,
+    render_unified_kpi_bar,
+    format_category_tab_label,
     increment_revision,
 )
 from gerber_viewer import display_gerber_overlay_diff
 from assembly_dxf import display_assembly_dxf_tab
 
-st.set_page_config(layout="wide", page_title="DRCチェッカー - 履歴")
+st.set_page_config(layout="wide", page_title="DRCチェッカー - 履歴", initial_sidebar_state="collapsed")
 
 hm = HistoryManager(base_dir="data_store")
 
-# サイドバーのコンパクト化CSS適用 & 最上部「検査」「履歴」ナビ表示
-apply_common_sidebar_style_and_nav()
-
-# サイドバーにレビュアー名設定（コンパクト見出し）
-with st.sidebar:
-    st.markdown('<div class="sb-sec-title">レビュー担当者設定</div>', unsafe_allow_html=True)
-    reviewer_name = st.text_input(
-        "レビュアー名",
-        value=st.session_state.get("last_operator_name", ""),
-        placeholder="例: 佐藤",
-    )
-    if reviewer_name:
-        st.session_state["last_operator_name"] = reviewer_name
+# サイドバー廃止・最上部「検査」「履歴」切替ヘッダーバー表示
+render_top_nav_header(active_page="history", page_subtitle="検査履歴・バージョン管理・社内共有")
 
 # =========================================================
 # 状態管理の初期化 (view_mode: "list" | "detail")
@@ -49,7 +42,6 @@ elif url_jid and url_jid != st.session_state.get("_synced_url_jid") and hm.get_j
     st.session_state["_synced_url_jid"] = url_jid
     st.session_state["hist_view_mode"] = "detail"
 
-# 全ジョブ件数確認（詳細ボタンの有効/無効判定用）
 latest_jobs = hm.list_jobs(limit=1)
 has_any_job = len(latest_jobs) > 0
 active_job_id = st.session_state.get("active_job_id")
@@ -59,17 +51,14 @@ if active_job_id and not hm.get_job(active_job_id):
     st.session_state["hist_view_mode"] = "list"
 
 # =========================================================
-# ヘッダー ＆ タブ風モード切替バー
+# 画面モード切替バー（履歴一覧 / 詳細・図面）
 # =========================================================
 view_mode = st.session_state["hist_view_mode"]
 
-hdr_c1, hdr_c2, hdr_c3 = st.columns([3.6, 1.1, 1.1])
-with hdr_c1:
-    st.title("検査履歴・バージョン管理")
-with hdr_c2:
-    st.write("")
+m_c1, m_c2, m_c3 = st.columns([1.2, 1.2, 4.6])
+with m_c1:
     if st.button(
-        "履歴一覧",
+        "📋 履歴一覧",
         type="primary" if view_mode == "list" else "secondary",
         use_container_width=True,
         key="btn_mode_list",
@@ -80,10 +69,9 @@ with hdr_c2:
             del st.query_params["job_id"]
         st.session_state.pop("_synced_url_jid", None)
         st.rerun()
-with hdr_c3:
-    st.write("")
+with m_c2:
     if st.button(
-        "詳細・図面",
+        "📐 詳細・図面",
         type="primary" if view_mode == "detail" else "secondary",
         disabled=(not has_any_job),
         use_container_width=True,
@@ -97,8 +85,8 @@ with hdr_c3:
 
 def _render_saved_fig(fig_obj, chart_key: str) -> None:
     fig_obj.update_layout(
-        height=850,
-        margin=dict(l=0, r=0, t=60, b=0),
+        height=UNIFIED_MAP_HEIGHT,
+        margin=dict(l=0, r=0, t=55, b=0),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -115,6 +103,104 @@ def _render_saved_fig(fig_obj, chart_key: str) -> None:
         config={"scrollZoom": True, "displaylogo": False},
         key=chart_key,
     )
+
+
+def _render_history_review_panel(
+    cat_key: str,
+    rules_in_cat: list,
+    fb_lookup: dict,
+    selected_job_id: str,
+    panel_suffix: str,
+) -> None:
+    """右ペインにルール判定・レビュー判定編集（一括保存対応）を表示する"""
+    has_any_fail = any(str(r.get("status", "")).upper() == "FAIL" for r in (rules_in_cat or []))
+
+    hdr1, hdr2 = st.columns([1.5, 1.0])
+    with hdr1:
+        st.markdown("**ルール判定・レビュー**")
+    with hdr2:
+        only_fail = st.checkbox(
+            "NGのみ表示",
+            value=has_any_fail,
+            key=f"hist_only_fail_{selected_job_id}_{cat_key}_{panel_suffix}",
+        )
+
+    editable_fbs = []
+    with st.container(height=UNIFIED_MAP_HEIGHT - 60, border=True):
+        shown_count = 0
+        for rule in (rules_in_cat or []):
+            status = str(rule.get("status", "FAIL")).upper()
+            if only_fail and status != "FAIL":
+                continue
+            shown_count += 1
+
+            r_name = rule.get("name", "")
+            summary = rule.get("summary", "")
+            errs = rule.get("errors") or []
+
+            if status == "PASS":
+                badge_html = '<span class="drc-badge drc-badge-pass">PASS</span>'
+            elif status == "SKIP":
+                badge_html = '<span class="drc-badge drc-badge-skip">SKIP</span>'
+            else:
+                badge_html = f'<span class="drc-badge drc-badge-fail">FAIL ({len(errs)}件)</span>'
+
+            st.markdown(f"{badge_html} **{r_name}**", unsafe_allow_html=True)
+            if summary:
+                st.caption(summary)
+
+            for idx, err_text in enumerate(errs):
+                st.markdown(
+                    f"<div style='font-size:0.83rem; color:#B91C1C; line-height:1.38; margin-top:4px;'>"
+                    f"<b>[{idx+1}]</b> {err_text}</div>",
+                    unsafe_allow_html=True,
+                )
+                fb = fb_lookup.get((cat_key, r_name, idx))
+                if fb:
+                    editable_fbs.append(fb)
+                    opts = list(JUDGMENT_LABELS.keys())
+                    cur_j = fb["judgment"] if fb["judgment"] in opts else "UNREVIEWED"
+                    rc1, rc2 = st.columns([1.15, 1.35])
+                    with rc1:
+                        st.selectbox(
+                            "判定",
+                            options=opts,
+                            index=opts.index(cur_j),
+                            format_func=lambda k: JUDGMENT_LABELS[k],
+                            key=f"fb_j_{fb['id']}_{panel_suffix}",
+                            label_visibility="collapsed",
+                        )
+                    with rc2:
+                        st.text_input(
+                            "コメント",
+                            value=fb["comment"],
+                            placeholder="対策・判定メモ",
+                            key=f"fb_c_{fb['id']}_{panel_suffix}",
+                            label_visibility="collapsed",
+                        )
+
+            st.markdown("<hr style='margin:0.45rem 0;'>", unsafe_allow_html=True)
+
+        if shown_count == 0:
+            if only_fail:
+                st.success("🟢 このカテゴリにNG項目はありません。")
+            else:
+                st.info("表示可能なルール結果がありません。")
+
+    if editable_fbs:
+        if st.button(
+            "このタブのレビュー判定をまとめて保存",
+            type="primary",
+            use_container_width=True,
+            key=f"btn_save_all_fb_{selected_job_id}_{cat_key}_{panel_suffix}",
+        ):
+            rev_user = st.session_state.get("last_operator_name", "")
+            for fb in editable_fbs:
+                new_j = st.session_state.get(f"fb_j_{fb['id']}_{panel_suffix}", fb["judgment"])
+                new_c = st.session_state.get(f"fb_c_{fb['id']}_{panel_suffix}", fb["comment"])
+                hm.update_error_feedback(fb["id"], new_j, reviewer=rev_user, comment=new_c)
+            st.toast("レビュー判定を保存しました")
+            st.rerun()
 
 
 # =========================================================
@@ -251,15 +337,44 @@ cur_board_code = meta.get("board_code", "")
 cur_rev = meta.get("revision", "Rev.1")
 next_rev = increment_revision(cur_rev)
 
-# アクションバー：共有ID・修正版の再検査・生データ取得・削除
+# 同一基板型番のバージョン変遷取得（親ジョブ比較用にも利用）
+rev_history = hm.get_revision_history(cur_board_code) if cur_board_code else []
+parent_jid = meta.get("parent_job_id", "")
+prev_job_summary = None
+prev_job_label = "前回"
+if rev_history:
+    rev_map = {rj["job_id"]: rj for rj in rev_history}
+    if parent_jid and parent_jid in rev_map:
+        prev_job_summary = rev_map[parent_jid]
+        prev_job_label = rev_map[parent_jid].get("revision", "前回")
+    else:
+        cur_idx = next((i for i, rj in enumerate(rev_history) if rj["job_id"] == selected_job_id), -1)
+        if cur_idx > 0:
+            prev_job_summary = rev_history[cur_idx - 1]
+            prev_job_label = rev_history[cur_idx - 1].get("revision", "前回")
+
+# アクションバー：基板型番・共有ID・レビュアー名・修正版の再検査・生データ取得・削除
 with st.container(border=True):
-    ac1, ac2, ac3, ac4 = st.columns([2.6, 2.0, 1.3, 0.9])
+    ac1, ac2, ac3, ac4, ac5 = st.columns([2.3, 1.1, 1.8, 1.1, 0.7])
     with ac1:
-        st.markdown(f"**共有用ジョブID**: `{selected_job_id}`")
-        st.caption("このページのブラウザURLをコピーして送ると、他のメンバーも同じ検査結果・図面を直接開けます。")
+        st.markdown(
+            f"**`{cur_board_code}` (`{cur_rev}`)** ｜ 工場: `{meta.get('factory', '-')}` ｜ "
+            f"層数: `{meta.get('layer_count', 2)}層` ｜ 担当: `{meta.get('operator') or '-'}`"
+        )
+        st.caption(f"共有ID: `{selected_job_id}`（ブラウザURLコピーでそのまま共有可）")
     with ac2:
+        rev_name = st.text_input(
+            "レビュアー名",
+            value=st.session_state.get("last_operator_name", ""),
+            placeholder="例: 佐藤",
+            key=f"hist_reviewer_input_{selected_job_id}",
+        )
+        if rev_name:
+            st.session_state["last_operator_name"] = rev_name
+    with ac3:
+        st.write("")
         if st.button(
-            f"修正版を再検査する（{cur_rev} -> {next_rev}）",
+            f"修正版を再検査（{cur_rev} -> {next_rev}）",
             type="primary",
             use_container_width=True,
         ):
@@ -284,19 +399,21 @@ with st.container(border=True):
             if hasattr(st, "switch_page"):
                 st.switch_page("app.py")
             else:
-                st.info("左サイドバーの「検査」を開くと再検査モードで開始できます。")
-    with ac3:
+                st.info("上部の「検査」ボタンを押すと再検査モードで開始できます。")
+    with ac4:
+        st.write("")
         raw_dl = hm.get_raw_zip_bytes(selected_job_id)
         if raw_dl:
             dl_name, dl_bytes = raw_dl
             st.download_button(
-                "生データZIP取得",
+                "生データZIP",
                 data=dl_bytes,
                 file_name=dl_name,
                 mime="application/zip",
                 use_container_width=True,
             )
-    with ac4:
+    with ac5:
+        st.write("")
         with st.popover("削除", use_container_width=True):
             st.warning("この履歴データを完全に削除しますか？")
             if st.button("削除を実行", type="primary", key=f"del_{selected_job_id}"):
@@ -309,20 +426,22 @@ with st.container(border=True):
                     del st.query_params["job_id"]
                 st.rerun()
 
-# 基本情報サマリー
-status_badge = "🔴 FAIL" if summary.get("overall_status") == "FAIL" else "🟢 PASS"
-st.markdown(
-    f"**基板型番**: `{cur_board_code}` (`{cur_rev}`) ｜ "
-    f"**判定**: {status_badge} ｜ "
-    f"**基板サイズ**: `{geom.get('width', 0):.2f} × {geom.get('height', 0):.2f} mm` ｜ "
-    f"**面付け**: `{geom.get('panels_x', 1)} × {geom.get('panels_y', 1)}` ｜ "
-    f"**工場**: `{meta.get('factory', '-')}` ｜ "
-    f"**層数**: `{meta.get('layer_count', 2)}層` ｜ "
-    f"**集計**: PASS `{summary.get('pass_count', 0)}` / FAIL `{summary.get('fail_count', 0)}` / SKIP `{summary.get('skip_count', 0)}`"
+# 検査画面と統一された5列KPIサマリーカード
+render_unified_kpi_bar(
+    overall_status=summary.get("overall_status", "FAIL"),
+    fail_rules=int(summary.get("fail_count", 0)),
+    total_err_items=int(summary.get("total_error_items", 0)),
+    pass_rules=int(summary.get("pass_count", 0)),
+    skip_rules=int(summary.get("skip_count", 0)),
+    board_width=float(geom.get("width", 0.0)),
+    board_height=float(geom.get("height", 0.0)),
+    panels_x=int(geom.get("panels_x", 1)),
+    panels_y=int(geom.get("panels_y", 1)),
+    prev_summary=prev_job_summary,
+    prev_label=prev_job_label,
 )
 
 # 同一基板型番のバージョン変遷タイムライン
-rev_history = hm.get_revision_history(cur_board_code) if cur_board_code else []
 if len(rev_history) >= 1:
     with st.expander(
         f"基板 {cur_board_code} のバージョン変遷履歴（全 {len(rev_history)} バージョン）",
@@ -382,7 +501,11 @@ cat_labels = {
 }
 available_cats = [c for c in cat_labels if c in drc_results] or list(drc_results.keys())
 
-tab_titles = [cat_labels.get(c, c) for c in available_cats] + ["ガーバー差分比較", "実装図作成"]
+tab_titles = [
+    format_category_tab_label(cat_labels.get(c, c), drc_results.get(c))
+    for c in available_cats
+] + ["ガーバー差分比較", "実装図作成"]
+
 all_tabs = st.tabs(tab_titles)
 sub_tabs = all_tabs[:-2]
 tab_diff = all_tabs[-2]
@@ -393,6 +516,7 @@ for tab_ui, cat_key in zip(sub_tabs, available_cats):
         matched_fig_keys = [
             k for k in saved_figs.keys() if k == cat_key or k.startswith(f"{cat_key}_")
         ]
+        rules_in_cat = drc_results.get(cat_key, [])
 
         if len(matched_fig_keys) >= 2:
             side_titles = ["Top面 マップ", "Bottom面 マップ"]
@@ -401,57 +525,28 @@ for tab_ui, cat_key in zip(sub_tabs, available_cats):
                 for i in range(len(matched_fig_keys))
             ]
             fig_tabs = st.tabs(fig_tab_labels)
-            for f_tab, fk in zip(fig_tabs, matched_fig_keys):
+            for idx_f, (f_tab, fk) in enumerate(zip(fig_tabs, matched_fig_keys)):
                 with f_tab:
-                    _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
+                    col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
+                    with col_map:
+                        _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
+                    with col_panel:
+                        _render_history_review_panel(
+                            cat_key, rules_in_cat, fb_lookup, selected_job_id, panel_suffix=f"s{idx_f}"
+                        )
         elif len(matched_fig_keys) == 1:
             fk = matched_fig_keys[0]
-            _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
-
-        for rule in drc_results.get(cat_key, []):
-            st_badge = {"PASS": "✅", "FAIL": "❌", "SKIP": "⏭️"}.get(rule.get("status"), "ℹ️")
-            with st.expander(
-                f"{st_badge} {rule.get('name')} — {rule.get('summary')}",
-                expanded=(rule.get("status") == "FAIL"),
-            ):
-                errs = rule.get("errors") or []
-                if not errs:
-                    st.write("違反項目はありません。")
-                for idx, err_text in enumerate(errs):
-                    fb = fb_lookup.get((cat_key, rule.get("name", ""), idx))
-                    if not fb:
-                        st.write(f"- {err_text}")
-                        continue
-
-                    c_msg, c_judg, c_comm, c_btn = st.columns([3.5, 1.5, 2.0, 0.8])
-                    with c_msg:
-                        st.markdown(f"**[{idx+1}]** {err_text}")
-                    with c_judg:
-                        opts = list(JUDGMENT_LABELS.keys())
-                        cur_j = fb["judgment"] if fb["judgment"] in opts else "UNREVIEWED"
-                        new_j = st.selectbox(
-                            "判定",
-                            options=opts,
-                            index=opts.index(cur_j),
-                            format_func=lambda k: JUDGMENT_LABELS[k],
-                            key=f"fb_j_{fb['id']}",
-                            label_visibility="collapsed",
-                        )
-                    with c_comm:
-                        new_c = st.text_input(
-                            "コメント",
-                            value=fb["comment"],
-                            placeholder="判定理由・対策メモ",
-                            key=f"fb_c_{fb['id']}",
-                            label_visibility="collapsed",
-                        )
-                    with c_btn:
-                        if st.button("保存", key=f"fb_save_{fb['id']}"):
-                            hm.update_error_feedback(
-                                fb["id"], new_j, reviewer=reviewer_name, comment=new_c
-                            )
-                            st.toast("判定ラベルを保存しました")
-                            st.rerun()
+            col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
+            with col_map:
+                _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
+            with col_panel:
+                _render_history_review_panel(
+                    cat_key, rules_in_cat, fb_lookup, selected_job_id, panel_suffix="main"
+                )
+        else:
+            _render_history_review_panel(
+                cat_key, rules_in_cat, fb_lookup, selected_job_id, panel_suffix="nofig"
+            )
 
 with tab_diff:
     display_gerber_overlay_diff(hm, selected_job_id, structured)

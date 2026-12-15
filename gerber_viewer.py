@@ -1,9 +1,8 @@
 """
 gerber_viewer.py
 ================
-検査ページ用「レイヤー別ガーバービューワー」および
+検査ページ用「レイヤー別ガーバービューワー」（2ペイン統一レイアウト）および
 履歴ページ用「バージョン間ガーバーオーバーレイ差分比較」モジュール
-（再起動耐性ディスクキャッシュ・タブ内描画安定版）
 """
 
 import io
@@ -17,6 +16,7 @@ from shapely.geometry import Polygon, Point, MultiPolygon
 from shapely.affinity import translate
 
 from data_parser import parse_gerber_to_polygons
+from history_manager import UNIFIED_MAP_HEIGHT, UNIFIED_PANE_RATIO
 
 
 _COMMON_LEGEND_LAYOUT = dict(
@@ -59,7 +59,6 @@ class _SafeBytesFile(io.BytesIO):
 
 
 def _clone_upload_file(file_obj):
-    """UploadedFile / StoredUploadFile から常に先頭ポインタの新しいBytesIOを生成する"""
     if file_obj is None:
         return None
     data = None
@@ -96,7 +95,6 @@ def _iter_flat_polygons(geom):
 
 
 def _geom_to_xy_arrays(geom, tolerance: float = 0.02):
-    """ShapelyジオメトリをPlotly描画用の純粋なfloat/None配列 (x_all, y_all) へ変換する"""
     if geom is None or geom.is_empty:
         return [], []
     simplified = geom.simplify(tolerance, preserve_topology=False)
@@ -135,14 +133,13 @@ def _add_xy_trace(fig, x_all, y_all, fillcolor, line_color, name, showlegend=Tru
 
 
 def parse_drill_to_polygons(file_obj):
-    """Excellon形式のドリルファイル(.drl)を簡易パースして穴ポリゴン群を返す"""
     safe_f = _clone_upload_file(file_obj)
     if safe_f is None:
         return Polygon()
 
     text = safe_f.getvalue().decode("utf-8", errors="ignore")
-    unit_scale = 1.0  # mm
-    divisor = 1000.0  # METRIC 3.3 想定
+    unit_scale = 1.0
+    divisor = 1000.0
     tools = {}
     cur_tool = None
     cur_x = 0.0
@@ -227,7 +224,7 @@ def _build_available_layer_entries(files_snapshot: dict):
 
 
 # =========================================================
-# ディスク＋メモリ 2段階キャッシュヘルパー（アプリ再起動後も即座に復元）
+# ディスク＋メモリ 2段階キャッシュヘルパー
 # =========================================================
 def _get_disk_cache_path(hm, jid: str, sk: str, ox: float, oy: float) -> Path:
     base_dir = Path(getattr(hm, "base_dir", "data_store"))
@@ -272,7 +269,6 @@ def _get_or_build_job_layer_xy(
         xy_cache[mem_key] = ([], [])
         return [], []
 
-    # 1. ディスクキャッシュがあれば再パースなしで即読み込み（アプリ再起動後も有効）
     disk_path = _get_disk_cache_path(hm, jid, sk, ox, oy)
     if disk_path.exists():
         try:
@@ -285,7 +281,6 @@ def _get_or_build_job_layer_xy(
         except Exception:
             pass
 
-    # 2. 初回のみガーバーをパースし、メモリとディスクの両方に保存
     poly = _get_layer_polygon_from_file(files_dict.get(sk), sk, ox, oy)
     x_all, y_all = _geom_to_xy_arrays(poly, tolerance=tolerance)
     xy_cache[mem_key] = (x_all, y_all)
@@ -302,11 +297,9 @@ def _get_or_build_job_layer_xy(
 
 
 # =========================================================
-# 1. 検査ページ用：レイヤー切替ガーバービューワー
+# 1. 検査ページ用：レイヤー切替ガーバービューワー（2ペイン統一レイアウト）
 # =========================================================
 def display_gerber_viewer(board, files_snapshot: dict):
-    st.header("ガーバービューワー")
-
     entries = _build_available_layer_entries(files_snapshot or {})
     if not entries:
         st.info("表示可能なガーバー・ドリルデータがありません。")
@@ -319,109 +312,113 @@ def display_gerber_viewer(board, files_snapshot: dict):
         if cb_key not in st.session_state:
             st.session_state[cb_key] = sk in ("outline", "top_pattern", "top_silk")
 
-    p1, p2, p3, p4, _ = st.columns([1.2, 1.3, 1.1, 1.0, 2.4])
-    with p1:
-        if st.button("Top面一式", use_container_width=True, key="gv_preset_top"):
-            for sk in avail_keys:
-                st.session_state[f"gv_chk_{sk}"] = sk in (
-                    "outline", "top_pattern", "top_mask", "top_silk", "top_mm", "drill"
-                )
-            st.rerun()
-    with p2:
-        if st.button("Bottom面一式", use_container_width=True, key="gv_preset_bot"):
-            for sk in avail_keys:
-                st.session_state[f"gv_chk_{sk}"] = sk in (
-                    "outline", "bot_pattern", "bot_mask", "bot_silk", "bot_mm", "drill"
-                )
-            st.rerun()
-    with p3:
-        if st.button("全層ON", use_container_width=True, key="gv_preset_all"):
-            for sk in avail_keys:
-                st.session_state[f"gv_chk_{sk}"] = True
-            st.rerun()
-    with p4:
-        if st.button("全解除", use_container_width=True, key="gv_preset_none"):
-            for sk in avail_keys:
-                st.session_state[f"gv_chk_{sk}"] = False
-            st.rerun()
+    col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
 
-    cols_per_row = 4
-    selected_entries = []
-    for i in range(0, len(entries), cols_per_row):
-        row_cols = st.columns(cols_per_row)
-        for col, entry in zip(row_cols, entries[i:i + cols_per_row]):
-            sk, label, fill_c, line_c, cache_attr = entry
-            with col:
+    with col_panel:
+        st.markdown("**表示レイヤー切替**")
+        p1, p2 = st.columns(2)
+        with p1:
+            if st.button("Top面一式", use_container_width=True, key="gv_preset_top"):
+                for sk in avail_keys:
+                    st.session_state[f"gv_chk_{sk}"] = sk in (
+                        "outline", "top_pattern", "top_mask", "top_silk", "top_mm", "drill"
+                    )
+                st.rerun()
+        with p2:
+            if st.button("Bottom面一式", use_container_width=True, key="gv_preset_bot"):
+                for sk in avail_keys:
+                    st.session_state[f"gv_chk_{sk}"] = sk in (
+                        "outline", "bot_pattern", "bot_mask", "bot_silk", "bot_mm", "drill"
+                    )
+                st.rerun()
+
+        p3, p4 = st.columns(2)
+        with p3:
+            if st.button("全層ON", use_container_width=True, key="gv_preset_all"):
+                for sk in avail_keys:
+                    st.session_state[f"gv_chk_{sk}"] = True
+                st.rerun()
+        with p4:
+            if st.button("全解除", use_container_width=True, key="gv_preset_none"):
+                for sk in avail_keys:
+                    st.session_state[f"gv_chk_{sk}"] = False
+                st.rerun()
+
+        selected_entries = []
+        with st.container(height=UNIFIED_MAP_HEIGHT - 125, border=True):
+            for entry in entries:
+                sk, label, fill_c, line_c, cache_attr = entry
                 if st.checkbox(label, key=f"gv_chk_{sk}"):
                     selected_entries.append(entry)
 
-    if not selected_entries:
-        st.info("表示する層にチェックを入れてください。")
-        return
+    with col_map:
+        if not selected_entries:
+            st.info("右側のパネルから表示する層にチェックを入れてください。")
+            return
 
-    fig = go.Figure()
-    status_slot = st.empty()
+        fig = go.Figure()
+        status_slot = st.empty()
 
-    for sk, label, fill_c, line_c, cache_attr in selected_entries:
-        if sk == "outline" and getattr(board, "outline_lines", None):
-            x_lines, y_lines = [], []
-            for line in board.outline_lines:
-                x, y = line.xy
-                x_lines.extend(list(x))
-                x_lines.append(None)
-                y_lines.extend(list(y))
-                y_lines.append(None)
-            fig.add_trace(
-                go.Scatter(
-                    x=x_lines,
-                    y=y_lines,
-                    mode="lines",
-                    line=dict(color="rgba(255,255,255,0.85)", width=1.2),
-                    name=label,
-                    hoverinfo="skip",
+        for sk, label, fill_c, line_c, cache_attr in selected_entries:
+            if sk == "outline" and getattr(board, "outline_lines", None):
+                x_lines, y_lines = [], []
+                for line in board.outline_lines:
+                    x, y = line.xy
+                    x_lines.extend(list(x))
+                    x_lines.append(None)
+                    y_lines.extend(list(y))
+                    y_lines.append(None)
+                fig.add_trace(
+                    go.Scatter(
+                        x=x_lines,
+                        y=y_lines,
+                        mode="lines",
+                        line=dict(color="rgba(255,255,255,0.85)", width=1.2),
+                        name=label,
+                        hoverinfo="skip",
+                    )
                 )
-            )
-            continue
+                continue
 
-        xy_cache_attr = f"_gv_xy_cached_{sk}"
-        if hasattr(board, xy_cache_attr):
-            x_all, y_all = getattr(board, xy_cache_attr)
-        else:
-            if cache_attr and hasattr(board, cache_attr):
-                poly = getattr(board, cache_attr)
+            xy_cache_attr = f"_gv_xy_cached_{sk}"
+            if hasattr(board, xy_cache_attr):
+                x_all, y_all = getattr(board, xy_cache_attr)
             else:
-                status_slot.caption(f"{label} を読み込み中...")
-                poly = _get_layer_polygon_from_file(
-                    files_snapshot.get(sk),
-                    sk,
-                    offset_x=getattr(board, "offset_x", 0.0),
-                    offset_y=getattr(board, "offset_y", 0.0),
-                )
-            x_all, y_all = _geom_to_xy_arrays(poly, tolerance=0.02)
-            setattr(board, xy_cache_attr, (x_all, y_all))
+                if cache_attr and hasattr(board, cache_attr):
+                    poly = getattr(board, cache_attr)
+                else:
+                    status_slot.caption(f"{label} を読み込み中...")
+                    poly = _get_layer_polygon_from_file(
+                        files_snapshot.get(sk),
+                        sk,
+                        offset_x=getattr(board, "offset_x", 0.0),
+                        offset_y=getattr(board, "offset_y", 0.0),
+                    )
+                x_all, y_all = _geom_to_xy_arrays(poly, tolerance=0.02)
+                setattr(board, xy_cache_attr, (x_all, y_all))
 
-        _add_xy_trace(fig, x_all, y_all, fill_c, line_c, label)
+            _add_xy_trace(fig, x_all, y_all, fill_c, line_c, label)
 
-    status_slot.empty()
+        status_slot.empty()
 
-    fig.update_layout(
-        xaxis_title="X (mm)",
-        yaxis_title="Y (mm)",
-        yaxis=dict(scaleanchor="x", scaleratio=1),
-        plot_bgcolor="black",
-        paper_bgcolor="black",
-        font=dict(color="white"),
-        height=850,
-        margin=dict(l=0, r=0, t=60, b=0),
-        dragmode="pan",
-        legend=_COMMON_LEGEND_LAYOUT,
-    )
-    st.plotly_chart(
-        fig,
-        use_container_width=True,
-        config={"scrollZoom": True, "displaylogo": False},
-        key="gerber_viewer_main_chart",
-    )
+        fig.update_layout(
+            xaxis_title="X (mm)",
+            yaxis_title="Y (mm)",
+            yaxis=dict(scaleanchor="x", scaleratio=1),
+            plot_bgcolor="black",
+            paper_bgcolor="black",
+            font=dict(color="white"),
+            height=UNIFIED_MAP_HEIGHT,
+            margin=dict(l=0, r=0, t=55, b=0),
+            dragmode="pan",
+            legend=_COMMON_LEGEND_LAYOUT,
+        )
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            config={"scrollZoom": True, "displaylogo": False},
+            key="gerber_viewer_main_chart",
+        )
 
 
 # =========================================================
@@ -566,8 +563,8 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
         plot_bgcolor="black",
         paper_bgcolor="black",
         font=dict(color="white"),
-        height=850,
-        margin=dict(l=0, r=0, t=60, b=0),
+        height=UNIFIED_MAP_HEIGHT,
+        margin=dict(l=0, r=0, t=55, b=0),
         dragmode="pan",
         legend=_COMMON_LEGEND_LAYOUT,
     )

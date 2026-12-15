@@ -321,10 +321,52 @@ def check_outline_interpolation(board):
             
     return _fmt(name, "FAIL", f"外形線に微小な隙間（ガーバー不備）が {len(interpolated)} 箇所検出されました。", errors, error_pts, debug_polys=interpolated)
 
+def _sanitize_outline_annotations(board):
+    """外形層に混入したシート外のVカット指示線・文字を除外し、シート外接寸法を補正する"""
+    all_polys = (
+        list(getattr(board, "child_polys", None) or [])
+        + list(getattr(board, "waste_polys", None) or [])
+        + list(getattr(board, "slit_polys", None) or [])
+    )
+    if not all_polys:
+        return
+
+    sheet_union = unary_union(all_polys)
+    if sheet_union.is_empty:
+        return
+
+    # 1. シート外接寸法を閉ポリゴン本体基準に補正（189x119等へ復元）
+    minx, miny, maxx, maxy = sheet_union.bounds
+    board.min_x, board.min_y, board.max_x, board.max_y = minx, miny, maxx, maxy
+    board.width = maxx - minx
+    board.height = maxy - miny
+
+    # 2. outline_lines からシート外側のVカット指示線・"V"文字を除外
+    if getattr(board, "outline_lines", None):
+        sheet_zone = sheet_union.buffer(0.05)
+        filtered = []
+        for ln in board.outline_lines:
+            if ln.length < 1e-6:
+                continue
+            inter = ln.intersection(sheet_zone)
+            inter_len = inter.length if not inter.is_empty else 0.0
+            if inter_len >= ln.length - 1e-3:
+                filtered.append(ln)
+            elif inter_len > 0.5:
+                if inter.geom_type == "LineString":
+                    filtered.append(inter)
+                elif hasattr(inter, "geoms"):
+                    for g in inter.geoms:
+                        if g.geom_type == "LineString" and g.length > 0.1:
+                            filtered.append(g)
+        board.outline_lines = filtered
+
+
 # ==========================================
 # 一括オーケストレーター
 # ==========================================
 def run_all_outline_rules(board):
+    _sanitize_outline_annotations(board)
     expected_vcuts = (len(board.v_cuts) if board.v_cuts else 0) + (len(board.h_cuts) if board.h_cuts else 0)
     return [
         check_dimensions(board),
@@ -336,5 +378,5 @@ def run_all_outline_rules(board):
         check_sheet_corner_chamfer(board),
         check_acute_angles(board),
         check_slit_width(board),
-        check_outline_interpolation(board) 
+        check_outline_interpolation(board)
     ]

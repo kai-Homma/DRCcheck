@@ -136,17 +136,17 @@ def _get_cached_mask_poly(board, side):
 
 
 def _build_pad_search_box(tx, ty, plen, pwid, pad_ori, comp_ori, cx, cy, is_bottom):
-    """PADS仕様（ローカル配置 → 裏面ならX軸反転 → 部品角度回転 → 絶対座標移動）でパッド検索枠を生成"""
+    """PADS仕様（ローカル配置 → 部品角度回転 → 裏面ならX軸反転 → 絶対座標移動）でパッド検索枠を生成"""
     p_box = box(-plen / 2.0, -pwid / 2.0, plen / 2.0, pwid / 2.0)
     if abs(pad_ori) > 0.01:
         p_box = rotate(p_box, pad_ori, origin=(0, 0), use_radians=False)
     p_box = translate(p_box, xoff=tx, yoff=ty)
 
-    if is_bottom:
-        p_box = scale(p_box, xfact=-1.0, yfact=1.0, origin=(0, 0))
-
     if abs(comp_ori) > 0.01:
         p_box = rotate(p_box, comp_ori, origin=(0, 0), use_radians=False)
+
+    if is_bottom:
+        p_box = scale(p_box, xfact=-1.0, yfact=1.0, origin=(0, 0))
 
     return translate(p_box, xoff=cx, yoff=cy)
 
@@ -164,7 +164,7 @@ def _match_resist_openings(search_box, resist_geoms, resist_tree, allow_multi=Fa
     query_box = search_box.buffer(0.05)
     hit_idxs = resist_tree.query(query_box, predicate='intersects')
     if len(hit_idxs) == 0:
-        return [search_box]
+        return []
 
     candidates = []
     for idx in hit_idxs:
@@ -176,7 +176,7 @@ def _match_resist_openings(search_box, resist_geoms, resist_tree, allow_multi=Fa
             candidates.append((inter_area, g))
 
     if not candidates:
-        return [search_box]
+        return []
 
     candidates.sort(key=lambda x: x[0], reverse=True)
 
@@ -186,9 +186,9 @@ def _match_resist_openings(search_box, resist_geoms, resist_tree, allow_multi=Fa
         return [g for area, g in candidates if area >= max_area * 0.3]
 
     best_g = candidates[0][1]
-    
-    # レジスト開口が1ピン枠の2.5倍以上大きい場合は、1ピン分の領域に切り出して個別判定できるようにする
-    if search_box.area > 0.001 and best_g.area > search_box.area * 2.5:
+
+    # 2ピン以上連結のギャング開口(1ピン枠の1.8倍以上)は、1ピン分の領域に切り出して個別判定する
+    if search_box.area > 0.001 and best_g.area > search_box.area * 1.8:
         clipped = best_g.intersection(search_box)
         if not clipped.is_empty and clipped.area > 0.002:
             return [clipped]

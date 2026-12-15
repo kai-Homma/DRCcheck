@@ -1,7 +1,7 @@
 """
 history_manager.py
 ==================
-PCB DRC 自動検査ツール用 履歴・バージョン管理・共有・AI学習データ蓄積モジュール
+PCB DRC 自動検査ツール用 履歴・バージョン管理・共有・AI学習データ蓄積・共通UIデザインシステムモジュール
 """
 
 import os
@@ -30,96 +30,190 @@ JUDGMENT_LABELS: Dict[str, str] = {
     "FIXED": "修正済",
 }
 
-def apply_common_sidebar_style_and_nav() -> None:
+# =====================================================================
+# 検査・履歴 共通UIデザインシステム（カラートークン・レイアウト定数・共通パーツ）
+# =====================================================================
+UI_COLORS: Dict[str, str] = {
+    "pass": "#16A34A",
+    "pass_bg": "#DCFCE7",
+    "fail": "#DC2626",
+    "fail_bg": "#FEE2E2",
+    "skip": "#64748B",
+    "skip_bg": "#F1F5F9",
+    "accent": "#0052CC",
+    "accent_bg": "#E6F4FF",
+    "border": "#E2E8F0",
+    "surface": "#F8FAFC",
+}
+
+UNIFIED_MAP_HEIGHT: int = 640
+UNIFIED_PANE_RATIO: List[float] = [7.0, 3.0]
+
+
+def format_category_tab_label(base_label: str, rule_results: Optional[List[Dict[str, Any]]]) -> str:
+    """検査カテゴリの結果に応じてタブ名にステータスアイコンとNG件数を自動付与する"""
+    if not rule_results:
+        return base_label
+    fail_rules = [r for r in rule_results if str(r.get("status", "")).upper() == "FAIL"]
+    pass_rules = [r for r in rule_results if str(r.get("status", "")).upper() == "PASS"]
+    if fail_rules:
+        err_items = sum(len(r.get("errors") or []) for r in fail_rules)
+        cnt = err_items if err_items > 0 else len(fail_rules)
+        return f"{base_label} ❌ ({cnt})"
+    if pass_rules:
+        return f"{base_label} ✅"
+    return f"{base_label} ⏭️"
+
+
+def render_unified_kpi_bar(
+    overall_status: str,
+    fail_rules: int,
+    total_err_items: int,
+    pass_rules: int,
+    skip_rules: int,
+    board_width: float = 0.0,
+    board_height: float = 0.0,
+    panels_x: int = 1,
+    panels_y: int = 1,
+    prev_summary: Optional[Dict[str, Any]] = None,
+    prev_label: str = "前回",
+) -> None:
+    """検査画面・履歴画面で共通使用する5列KPIサマリーカードを描画する"""
+    import streamlit as st
+
+    status_disp = "🟢 PASS" if str(overall_status).upper() == "PASS" else "🔴 FAIL"
+    size_disp = (
+        f"{board_width:.1f} × {board_height:.1f} mm"
+        if (board_width > 0 and board_height > 0)
+        else "-"
+    )
+    panel_sub = f"面付け: {panels_x} × {panels_y}" if (panels_x > 1 or panels_y > 1) else "単品（面付けなし）"
+
+    with st.container(border=True):
+        c1, c2, c3, c4, c5 = st.columns([1.15, 1.15, 1.15, 1.15, 1.4])
+        if prev_summary:
+            p_status = prev_summary.get("overall_status", "-")
+            p_fail = int(prev_summary.get("fail_count", 0))
+            p_items = int(prev_summary.get("total_error_items", 0))
+            d_fail = fail_rules - p_fail
+            d_items = total_err_items - p_items
+
+            c1.metric("総合判定", status_disp, delta=f"{prev_label}: {p_status}", delta_color="off")
+            c2.metric(
+                "NGルール数",
+                f"{fail_rules} 件",
+                delta=f"{d_fail:+d} 件 ({prev_label}: {p_fail})",
+                delta_color="inverse",
+            )
+            c3.metric(
+                "NG箇所数 (合計)",
+                f"{total_err_items} 箇所",
+                delta=f"{d_items:+d} 箇所 ({prev_label}: {p_items})",
+                delta_color="inverse",
+            )
+            c4.metric("PASS / SKIP", f"{pass_rules} / {skip_rules} 件")
+            c5.metric("基板サイズ", size_disp, delta=panel_sub, delta_color="off")
+        else:
+            c1.metric("総合判定", status_disp)
+            c2.metric("NGルール数", f"{fail_rules} 件")
+            c3.metric("NG箇所数 (合計)", f"{total_err_items} 箇所")
+            c4.metric("PASS / SKIP", f"{pass_rules} / {skip_rules} 件")
+            c5.metric("基板サイズ", size_disp, delta=panel_sub, delta_color="off")
+
+
+def render_top_nav_header(active_page: str = "inspect", page_subtitle: str = "") -> None:
     """
-    サイドバーの文字重なりを防ぎつつ適度にコンパクト化し、
-    最上部のページ切替ナビゲーションを「検査」「履歴」表示に統一する。
+    サイドバーを廃止し、画面最上部に統一デザインCSSと「検査」「履歴」切替ヘッダーバーを描画する。
     """
     import streamlit as st
 
     st.markdown(
         """
         <style>
-        /* デフォルトの英語ページナビ (app / history) を非表示 */
-        [data-testid="stSidebarNav"] {
+        /* サイドバーおよび開閉ボタンを完全に非表示 */
+        [data-testid="stSidebar"],
+        [data-testid="collapsedControl"],
+        [data-testid="stSidebarCollapsedControl"] {
             display: none !important;
         }
-        /* サイドバー上部の余白を適度に調整 */
-        [data-testid="stSidebarHeader"] {
-            height: 1.75rem !important;
-            min-height: 1.75rem !important;
-            padding: 0.35rem 0.75rem 0 0.75rem !important;
+        /* メインエリア余白の最適化 */
+        .block-container {
+            padding-top: 4.0rem !important;
+            padding-bottom: 2.0rem !important;
+            max-width: 100% !important;
         }
-        [data-testid="stSidebarUserContent"] {
-            padding-top: 0.5rem !important;
-            padding-bottom: 1.0rem !important;
-        }
-        /* 要素間の縦間隔（詰めすぎず重ならない間隔） */
-        [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
-            gap: 0.65rem !important;
-        }
-        /* Streamlit標準の負マージン(-1rem)をリセットして文字重なりを防止 */
-        [data-testid="stSidebar"] .stMarkdown,
-        [data-testid="stSidebar"] [data-testid="stMarkdown"],
-        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] {
-            margin-bottom: 0 !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] > p {
-            margin-bottom: 0 !important;
-        }
-        /* 区切り線(hr)の上下余白 */
-        [data-testid="stSidebar"] hr {
-            margin: 0.25rem 0 !important;
-        }
-        /* 最上部「検査」「履歴」ナビリンクを大きく強調 */
-        [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] {
-            padding: 0.45rem 0.75rem !important;
-            border-radius: 0.45rem !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] p {
-            font-size: 1.15rem !important;
-            font-weight: 700 !important;
-            letter-spacing: 0.05em !important;
-        }
-        /* セクション見出し */
-        .sb-sec-title {
-            font-size: 0.95rem;
-            font-weight: 700;
-            margin: 0.1rem 0 0.1rem 0 !important;
-            line-height: 1.4;
-        }
-        /* 各入力項目のラベル余白 */
-        [data-testid="stSidebar"] [data-testid="stWidgetLabel"] {
-            margin-bottom: 0.25rem !important;
-            min-height: 1.25rem !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p {
-            font-size: 0.85rem !important;
-        }
-        /* アップロード枠の縦伸び防止 */
+        /* アップロード枠のコンパクト化 */
         [data-testid="stFileUploader"] section {
-            padding: 0.55rem 0.7rem !important;
-            max-height: 105px;
-            overflow-y: auto;
+            padding: 0.65rem 0.85rem !important;
         }
+        /* KPIメトリクスカードの視認性統一 */
+        [data-testid="stMetricValue"] {
+            font-size: 1.35rem !important;
+            font-weight: 700 !important;
+        }
+        [data-testid="stMetricLabel"] p {
+            font-size: 0.82rem !important;
+            font-weight: 600 !important;
+        }
+        /* タブ見出しの視認性向上 */
+        button[data-baseweb="tab"] p {
+            font-weight: 600 !important;
+            font-size: 0.92rem !important;
+        }
+        /* ピル型ステータスバッジ */
+        .drc-badge {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 0.76rem;
+            font-weight: 700;
+            line-height: 1.4;
+            vertical-align: middle;
+        }
+        .drc-badge-pass { background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
+        .drc-badge-fail { background: #FEE2E2; color: #991B1B; border: 1px solid #FCA5A5; }
+        .drc-badge-skip { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    with st.sidebar:
-        if hasattr(st, "page_link"):
-            st.page_link("app.py", label="検査", use_container_width=True)
-            st.page_link("pages/1_history.py", label="履歴", use_container_width=True)
-        else:
-            nc1, nc2 = st.columns(2)
-            with nc1:
-                if st.button("検査", use_container_width=True, key="_nav_btn_app"):
-                    st.switch_page("app.py")
-            with nc2:
-                if st.button("履歴", use_container_width=True, key="_nav_btn_hist"):
-                    st.switch_page("pages/1_history.py")
-        st.markdown("---")
+    h1, h2, h3 = st.columns([4.2, 0.9, 0.9])
+    with h1:
+        sub_html = (
+            f"<span style='font-size:0.9rem; font-weight:500; color:#64748B; margin-left:0.6rem;'>{page_subtitle}</span>"
+            if page_subtitle else ""
+        )
+        st.markdown(
+            f"<div style='font-size:1.55rem; font-weight:800; line-height:1.3; padding-top:0.15rem;'>"
+            f"基板 DRC システム{sub_html}</div>",
+            unsafe_allow_html=True,
+        )
+    with h2:
+        if st.button(
+            "検査",
+            type="primary" if active_page == "inspect" else "secondary",
+            use_container_width=True,
+            key=f"_top_nav_inspect_{active_page}",
+        ):
+            if active_page != "inspect" and hasattr(st, "switch_page"):
+                st.switch_page("app.py")
+    with h3:
+        if st.button(
+            "履歴",
+            type="primary" if active_page == "history" else "secondary",
+            use_container_width=True,
+            key=f"_top_nav_history_{active_page}",
+        ):
+            if active_page != "history" and hasattr(st, "switch_page"):
+                st.switch_page("pages/1_history.py")
+
+    st.markdown("<hr style='margin:0.4rem 0 0.75rem 0;'>", unsafe_allow_html=True)
+
+
+def apply_common_sidebar_style_and_nav(active_page: str = "inspect") -> None:
+    """後方互換用ラッパー（上部ナビゲーションバーを描画）"""
+    render_top_nav_header(active_page=active_page)
 
 
 class StoredUploadFile(io.BytesIO):
@@ -146,7 +240,7 @@ def increment_revision(rev: str) -> str:
 
 
 # =====================================================================
-# スレッドセーフな Plotly 図面キャプチャ (viewer.py 無改造で保存可能)
+# スレッドセーフな Plotly 図面キャプチャ
 # =====================================================================
 _hook_lock = threading.Lock()
 _tls = threading.local()
@@ -250,10 +344,6 @@ def _read_upload_bytes(file_obj: Any) -> Optional[Tuple[str, bytes]]:
 
 
 def snapshot_uploaded_files(file_map: Dict[str, Any]) -> Dict[str, StoredUploadFile]:
-    """
-    Streamlitの再実行(rerun)を跨いでも安全に保持できるよう、
-    アップロード済みファイルをメモリ上の StoredUploadFile にスナップショット化する。
-    """
     snap: Dict[str, StoredUploadFile] = {}
     for slot, fobj in (file_map or {}).items():
         info = _read_upload_bytes(fobj)
@@ -264,7 +354,6 @@ def snapshot_uploaded_files(file_map: Dict[str, Any]) -> Dict[str, StoredUploadF
 
 
 def infer_board_code_from_files(uploaded_files: Dict[str, Any]) -> str:
-    """アップロードされたASCまたはガーバーファイル名から基板型番を自動推定"""
     for slot in ("asc", "outline", "top_pattern", "bot_pattern"):
         info = _read_upload_bytes(uploaded_files.get(slot))
         if info:
@@ -648,7 +737,6 @@ class HistoryManager:
         return dict(row) if row else None
 
     def get_revision_history(self, board_code: str) -> List[Dict[str, Any]]:
-        """同一基板型番(board_code)のバージョン履歴を古い順(Rev.1 -> Rev.2 -> ...)で取得"""
         with self._connect() as conn:
             rows = conn.execute(
                 """

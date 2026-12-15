@@ -7,6 +7,11 @@ from shapely.affinity import translate, rotate
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 from data_parser import parse_gerber_to_polygons
+from history_manager import (
+    UNIFIED_MAP_HEIGHT,
+    UNIFIED_PANE_RATIO,
+    UI_COLORS,
+)
 
 try:
     from silk_recognizer import extract_gerber_silk_texts
@@ -64,48 +69,115 @@ def _get_or_build_gerber_silk_texts(board):
     return texts
 
 
-def _render_rule_results(results_list):
-    st.markdown("---")
-    for r in results_list:
-        st.subheader(r['name'])
-        status = r.get('status', 'FAIL')
-        summary = r.get('summary', '')
-        errors = r.get('errors', [])
+def _extract_rule_error_entries(rule: dict, side: str = None):
+    """
+    ルール辞書から右ペイン表示用のエラーテキストリストを抽出する。
+    side が指定された場合は該当面（【Top面】/【Bottom面】）のエラーを抽出する。
+    """
+    all_errs = rule.get("errors") or []
+    if side:
+        side_prefix = f"【{side}面】"
+        other_prefix = "【Bottom面】" if side == "Top" else "【Top面】"
+        return [e for e in all_errs if side_prefix in e or other_prefix not in e]
+    return list(all_errs)
 
-        if status == 'PASS':
-            st.markdown(f"**【合格】** {summary}")
-        elif status == 'SKIP':
-            st.markdown(f":gray[**【スキップ】** {summary}]")
-        else:
-            st.markdown(f":red[**【不合格】** {summary}]")
-            if len(errors) > 20:
-                st.dataframe(pd.DataFrame({'エラー詳細': errors}), use_container_width=True)
+
+def _render_rule_navigator_panel(results_list, pane_key: str, side: str = None):
+    """
+    右ペインにルール判定結果とエラー一覧を描画する（軽量・高速表示）。
+    """
+    has_any_fail = any(str(r.get("status", "")).upper() == "FAIL" for r in (results_list or []))
+
+    hdr_c1, hdr_c2 = st.columns([1.5, 1.0])
+    with hdr_c1:
+        st.markdown("**ルール判定・エラー一覧**")
+    with hdr_c2:
+        only_fail = st.checkbox(
+            "NGのみ表示",
+            value=has_any_fail,
+            key=f"chk_only_fail_{pane_key}",
+        )
+
+    with st.container(height=UNIFIED_MAP_HEIGHT - 15, border=True):
+        shown_count = 0
+        for r in (results_list or []):
+            status = str(r.get("status", "FAIL")).upper()
+            if only_fail and status != "FAIL":
+                continue
+            shown_count += 1
+
+            r_name = r.get("name", "")
+            summary = r.get("summary", "")
+            entries = _extract_rule_error_entries(r, side=side)
+
+            if status == "PASS":
+                badge_html = '<span class="drc-badge drc-badge-pass">PASS</span>'
+            elif status == "SKIP":
+                badge_html = '<span class="drc-badge drc-badge-skip">SKIP</span>'
             else:
-                for err in errors:
-                    st.markdown(f"- :red[{err}]")
-        st.markdown("---")
+                badge_html = f'<span class="drc-badge drc-badge-fail">FAIL ({len(entries)}件)</span>'
+
+            st.markdown(f"{badge_html} **{r_name}**", unsafe_allow_html=True)
+            if summary:
+                st.caption(summary)
+
+            if status == "FAIL" and entries:
+                for msg in entries:
+                    clean_msg = msg.replace("【Top面】", "").replace("【Bottom面】", "").strip()
+                    st.markdown(
+                        f"<div style='font-size:0.83rem; color:#B91C1C; line-height:1.38; margin-bottom:2px;'>• {clean_msg}</div>",
+                        unsafe_allow_html=True,
+                    )
+
+            st.markdown("<hr style='margin:0.45rem 0;'>", unsafe_allow_html=True)
+
+        if shown_count == 0:
+            if only_fail:
+                st.success("🟢 このカテゴリにNG項目はありません。")
+            else:
+                st.info("表示可能なルール結果がありません。")
 
 
 def display_extracted_data(board_data):
-    st.header("抽出データ確認")
-    st.subheader("基板・面付け情報")
-    col1, col2, col3 = st.columns(3)
-    col1.metric("面付け数", f"{board_data.panels_x} x {board_data.panels_y}")
-    col2.metric("子基板数", len(board_data.child_polys))
-    col3.metric("Vカット本数 (縦/横)", f"{len(board_data.v_cuts)} / {len(board_data.h_cuts)}")
+    st.subheader("抽出データ確認")
 
-    st.subheader("部品データ一覧")
-    if board_data.components:
-        comp_list = []
-        for c in board_data.components.values():
-            row = c.copy()
-            attrs = row.pop('Attributes', {})
-            row.update(attrs)
-            comp_list.append(row)
+    comp_dict = board_data.components or {}
+    comp_list = []
+    open_count = 0
+    top_count = 0
+    bot_count = 0
 
+    for c in comp_dict.values():
+        row = c.copy()
+        attrs = row.pop('Attributes', {})
+        row.update(attrs)
+
+        layer_v = str(row.get("Layer") or "").strip().lower()
+        if layer_v == "bottom":
+            bot_count += 1
+        else:
+            top_count += 1
+
+        val_s = str(row.get("Value") or "").lower()
+        rem_s = str(row.get("REMARK") or "").lower()
+        is_open = ("open" in val_s) or ("open" in rem_s)
+        if is_open:
+            open_count += 1
+
+        row["実装状態"] = "未実装 (OPEN)" if is_open else "実装"
+        comp_list.append(row)
+
+    with st.container(border=True):
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("面付け数", f"{board_data.panels_x} × {board_data.panels_y}", delta=f"子基板数: {len(board_data.child_polys)} 枚", delta_color="off")
+        col2.metric("Vカット本数 (縦 / 横)", f"{len(board_data.v_cuts)} / {len(board_data.h_cuts)} 本")
+        col3.metric("抽出部品数 (合計)", f"{len(comp_list)} 点", delta=f"Top: {top_count} / Bottom: {bot_count}", delta_color="off")
+        col4.metric("未実装 (OPEN) 部品", f"{open_count} 点", delta=f"実装対象: {len(comp_list) - open_count} 点", delta_color="off")
+
+    if comp_list:
         df_comp = pd.DataFrame(comp_list)
         desired_order = [
-            'RefDes', 'PART CODE', 'PART NAME', 'PART DESC',
+            'RefDes', '実装状態', 'PART CODE', 'PART NAME', 'PART DESC',
             'Value', 'MAKER', 'SIZE', 'X', 'Y', 'Ori',
             'Layer', 'REMARK', 'PartType', 'Decal', 'HasSilk'
         ]
@@ -113,7 +185,42 @@ def display_extracted_data(board_data):
             if col not in df_comp.columns:
                 df_comp[col] = ""
         other_cols = [c for c in df_comp.columns if c not in desired_order]
-        st.dataframe(df_comp[desired_order + other_cols], use_container_width=True)
+        df_comp = df_comp[desired_order + other_cols].fillna("")
+
+        f1, f2, f3 = st.columns([2.4, 1.2, 1.2])
+        with f1:
+            q_txt = st.text_input(
+                "部品フィルタ（RefDes / PART CODE / Value / PartType）",
+                placeholder="例: R1 / 10k / TSSOP",
+                key="ext_comp_search",
+            )
+        with f2:
+            f_layer = st.selectbox("実装面", ["ALL", "Top", "Bottom"], key="ext_comp_layer")
+        with f3:
+            st.write("")
+            only_open = st.checkbox("未実装 (OPEN) のみ", value=False, key="ext_comp_only_open")
+
+        filtered_df = df_comp
+        if f_layer != "ALL":
+            filtered_df = filtered_df[filtered_df["Layer"].astype(str).str.lower() == f_layer.lower()]
+        if only_open:
+            filtered_df = filtered_df[filtered_df["実装状態"] != "実装"]
+        if q_txt.strip():
+            q_low = q_txt.strip().lower()
+            mask_q = (
+                filtered_df["RefDes"].astype(str).str.lower().str.contains(q_low, na=False)
+                | filtered_df["PART CODE"].astype(str).str.lower().str.contains(q_low, na=False)
+                | filtered_df["Value"].astype(str).str.lower().str.contains(q_low, na=False)
+                | filtered_df["PartType"].astype(str).str.lower().str.contains(q_low, na=False)
+            )
+            filtered_df = filtered_df[mask_q]
+
+        st.dataframe(
+            filtered_df,
+            use_container_width=True,
+            hide_index=True,
+            height=520,
+        )
     else:
         st.write("部品データが抽出されていません。")
 
@@ -169,70 +276,74 @@ def add_multi_poly_trace(fig, polys, fillcolor, name, line_color, showlegend=Tru
 
 
 def display_outline_results(results_list, board):
-    st.header("外形チェック")
     if not results_list or not board.outline_lines:
-        st.write("外形データ (ol) がないためスキップしました。")
+        st.info("外形データ (ol) がないためスキップしました。")
         return
-    _render_rule_results(results_list)
 
-    st.subheader("面付け・Vカット ビューワー")
-    fig = go.Figure()
-    x_lines, y_lines = [], []
-    for line in board.outline_lines:
-        x, y = line.xy
-        x_lines.extend(list(x) + [None])
-        y_lines.extend(list(y) + [None])
-    fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.5)', width=1), name='Gerber Lines', hoverinfo='skip'))
+    pane_key = "outline_main"
+    col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
 
-    for i, vx in enumerate(board.v_cuts):
-        fig.add_trace(go.Scatter(x=[vx, vx], y=[board.min_y - 5, board.max_y + 5], mode='lines', line=dict(color='magenta', width=2, dash='dash'), name='V-cut', showlegend=(i == 0 and not board.h_cuts)))
-    for i, hy in enumerate(board.h_cuts):
-        fig.add_trace(go.Scatter(x=[board.min_x - 5, board.max_x + 5], y=[hy, hy], mode='lines', line=dict(color='magenta', width=2, dash='dash'), name='V-cut', showlegend=(i == 0)))
+    with col_map:
+        fig = go.Figure()
+        x_lines, y_lines = [], []
+        for line in board.outline_lines:
+            x, y = line.xy
+            x_lines.extend(list(x) + [None])
+            y_lines.extend(list(y) + [None])
+        fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.5)', width=1), name='Gerber Lines', hoverinfo='skip'))
 
-    add_multi_poly_trace(fig, board.waste_polys, 'rgba(128, 128, 128, 0.4)', 'Waste', 'rgba(128,128,128,0.8)')
-    add_multi_poly_trace(fig, board.slit_polys, 'rgba(255, 165, 0, 0.4)', 'Slit', 'rgba(255,165,0,0.8)')
-    add_multi_poly_trace(fig, board.child_polys, 'rgba(65, 105, 225, 0.4)', 'Child Board', 'rgba(65,105,225,0.8)')
+        for i, vx in enumerate(board.v_cuts):
+            fig.add_trace(go.Scatter(x=[vx, vx], y=[board.min_y - 5, board.max_y + 5], mode='lines', line=dict(color='magenta', width=2, dash='dash'), name='V-cut', showlegend=(i == 0 and not board.h_cuts)))
+        for i, hy in enumerate(board.h_cuts):
+            fig.add_trace(go.Scatter(x=[board.min_x - 5, board.max_x + 5], y=[hy, hy], mode='lines', line=dict(color='magenta', width=2, dash='dash'), name='V-cut', showlegend=(i == 0)))
 
-    error_colors = ['red', 'cyan', 'yellow', 'orange', 'purple']
-    color_idx = 0
-    for r in results_list:
-        if r.get('error_pts'):
-            c = error_colors[color_idx % len(error_colors)]
-            xs = [p[0] for p in r['error_pts']]
-            ys = [p[1] for p in r['error_pts']]
-            fig.add_trace(go.Scatter(
-                x=xs, y=ys, mode='markers',
-                marker=dict(color=c, size=12, symbol='x', line=dict(width=2, color=c)),
-                name=r['name']
-            ))
-            color_idx += 1
+        add_multi_poly_trace(fig, board.waste_polys, 'rgba(128, 128, 128, 0.4)', 'Waste', 'rgba(128,128,128,0.8)')
+        add_multi_poly_trace(fig, board.slit_polys, 'rgba(255, 165, 0, 0.4)', 'Slit', 'rgba(255,165,0,0.8)')
+        add_multi_poly_trace(fig, board.child_polys, 'rgba(65, 105, 225, 0.4)', 'Child Board', 'rgba(65,105,225,0.8)')
 
-    fig.update_layout(
-        xaxis_title="X (mm)", yaxis_title="Y (mm)",
-        yaxis=dict(scaleanchor="x", scaleratio=1),
-        plot_bgcolor='black', paper_bgcolor='black',
-        font=dict(color='white'), height=850,
-        margin=dict(l=0, r=0, t=60, b=0),
-        dragmode='pan',
-        legend=_COMMON_LEGEND_LAYOUT
-    )
-    st.plotly_chart(
-        fig,
-        use_container_width=True,
-        config={'scrollZoom': True, 'displaylogo': False}
-    )
+        error_colors = ['red', 'cyan', 'yellow', 'orange', 'purple']
+        color_idx = 0
+        for r in results_list:
+            if r.get('error_pts'):
+                c = error_colors[color_idx % len(error_colors)]
+                xs = [p[0] for p in r['error_pts']]
+                ys = [p[1] for p in r['error_pts']]
+                fig.add_trace(go.Scatter(
+                    x=xs, y=ys, mode='markers',
+                    marker=dict(color=c, size=12, symbol='x', line=dict(width=2, color=c)),
+                    name=r['name']
+                ))
+                color_idx += 1
+
+        fig.update_layout(
+            xaxis_title="X (mm)", yaxis_title="Y (mm)",
+            yaxis=dict(scaleanchor="x", scaleratio=1),
+            plot_bgcolor='black', paper_bgcolor='black',
+            font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
+            margin=dict(l=0, r=0, t=55, b=0),
+            dragmode='pan',
+            legend=_COMMON_LEGEND_LAYOUT
+        )
+        st.plotly_chart(
+            fig,
+            use_container_width=True,
+            config={'scrollZoom': True, 'displaylogo': False},
+            key=f"chart_{pane_key}",
+        )
+
+    with col_panel:
+        _render_rule_navigator_panel(results_list, pane_key=pane_key)
 
 
 def display_placement_results(results_list, board):
-    st.header("部品配置チェック")
     if not results_list:
-        st.write("配置チェックが実行されていません。")
+        st.info("配置チェックが実行されていません。")
         return
-    _render_rule_results(results_list)
 
-    if hasattr(board, '_placement_context'):
-        ctx = board._placement_context
-        st.subheader("面付け展開後 部品配置ビューワー")
+    pane_key = "placement_main"
+    col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
+
+    with col_map:
         fig = go.Figure()
         if board.outline_lines:
             x_lines, y_lines = [], []
@@ -247,10 +358,12 @@ def display_placement_results(results_list, board):
         for hy in board.h_cuts:
             fig.add_trace(go.Scatter(x=[board.min_x - 5, board.max_x + 5], y=[hy, hy], mode='lines', line=dict(color='magenta', width=1.5, dash='dash'), name='V-cut', showlegend=False))
 
-        top_polys = [d['poly'] for d in ctx['panelized_top'].values()]
-        bot_polys = [d['poly'] for d in ctx['panelized_bot'].values()]
-        add_multi_poly_trace(fig, top_polys, 'rgba(255, 69, 0, 0.4)', 'Top Layer Parts', 'rgba(255, 69, 0, 0.8)')
-        add_multi_poly_trace(fig, bot_polys, 'rgba(30, 144, 255, 0.4)', 'Bottom Layer Parts', 'rgba(30, 144, 255, 0.8)')
+        if hasattr(board, '_placement_context'):
+            ctx = board._placement_context
+            top_polys = [d['poly'] for d in ctx['panelized_top'].values()]
+            bot_polys = [d['poly'] for d in ctx['panelized_bot'].values()]
+            add_multi_poly_trace(fig, top_polys, 'rgba(255, 69, 0, 0.4)', 'Top Layer Parts', 'rgba(255, 69, 0, 0.8)')
+            add_multi_poly_trace(fig, bot_polys, 'rgba(30, 144, 255, 0.4)', 'Bottom Layer Parts', 'rgba(30, 144, 255, 0.8)')
 
         coord_msgs = defaultdict(list)
         for r in results_list:
@@ -297,19 +410,23 @@ def display_placement_results(results_list, board):
             xaxis_title="X (mm)", yaxis_title="Y (mm)",
             yaxis=dict(scaleanchor="x", scaleratio=1),
             plot_bgcolor='black', paper_bgcolor='black',
-            font=dict(color='white'), height=850,
-            margin=dict(l=0, r=0, t=60, b=0),
+            font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
+            margin=dict(l=0, r=0, t=55, b=0),
             dragmode='pan',
             legend=_COMMON_LEGEND_LAYOUT
         )
         st.plotly_chart(
             fig,
             use_container_width=True,
-            config={'scrollZoom': True, 'displaylogo': False}
+            config={'scrollZoom': True, 'displaylogo': False},
+            key=f"chart_{pane_key}",
         )
 
+    with col_panel:
+        _render_rule_navigator_panel(results_list, pane_key=pane_key)
 
-def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
+
+def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list, pane_key: str):
     silk_cache_attr = f"_cached_silk_{side.lower()}"
     mask_cache_attr = f"_cached_mask_{side.lower()}"
 
@@ -438,57 +555,61 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list):
         xaxis_title="X (mm)", yaxis_title="Y (mm)",
         yaxis=dict(scaleanchor="x", scaleratio=1),
         plot_bgcolor='black', paper_bgcolor='black',
-        font=dict(color='white'), height=850,
-        margin=dict(l=0, r=0, t=60, b=0),
+        font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
+        margin=dict(l=0, r=0, t=55, b=0),
         dragmode='pan',
         legend=_COMMON_LEGEND_LAYOUT
     )
     st.plotly_chart(
         fig,
         use_container_width=True,
-        config={'scrollZoom': True, 'displaylogo': False}
+        config={'scrollZoom': True, 'displaylogo': False},
+        key=f"chart_{pane_key}",
     )
 
 
 def display_silk_results(results_list, board):
-    st.header("シルクチェック")
     if not results_list:
         return
-    _render_rule_results(results_list)
-
-    st.subheader("シルク・レジスト開口干渉 ＆ エラービューワー")
 
     tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
 
     with tab_top:
-        if board.top_silk_file:
-            _plot_silk_hybrid_view(board.top_silk_file, board.top_mask_file, "Top", board, results_list)
-        else:
-            st.info("Top面のシルクデータがありません。")
+        pane_key = "silk_top"
+        col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
+        with col_map:
+            if board.top_silk_file:
+                _plot_silk_hybrid_view(board.top_silk_file, board.top_mask_file, "Top", board, results_list, pane_key)
+            else:
+                st.info("Top面のシルクデータがありません。")
+        with col_panel:
+            _render_rule_navigator_panel(results_list, pane_key=pane_key, side="Top")
 
     with tab_bot:
-        if board.bot_silk_file:
-            _plot_silk_hybrid_view(board.bot_silk_file, board.bot_mask_file, "Bottom", board, results_list)
-        else:
-            st.info("Bottom面のシルクデータがありません。")
+        pane_key = "silk_bot"
+        col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
+        with col_map:
+            if board.bot_silk_file:
+                _plot_silk_hybrid_view(board.bot_silk_file, board.bot_mask_file, "Bottom", board, results_list, pane_key)
+            else:
+                st.info("Bottom面のシルクデータがありません。")
+        with col_panel:
+            _render_rule_navigator_panel(results_list, pane_key=pane_key, side="Bottom")
 
 
 def display_mask_results(results_list, board):
-    st.header("メタルマスクチェック")
     if not results_list:
-        st.write("メタルマスクチェックが実行されていません。")
+        st.info("メタルマスクチェックが実行されていません。")
         return
-    _render_rule_results(results_list)
 
     from rules.rule_mask import _get_cached_mm_polys, _extract_smd_pads_for_layer
 
-    def _plot_mask_layer(side):
+    def _plot_mask_layer(side, pane_key: str):
         mm_file = board.top_mm_file if side == 'Top' else board.bot_mm_file
         if not mm_file:
             st.info(f"{side}面のメタルマスクがありません。")
             return
 
-        # ガーバーのレジストデータ（キャッシュがあれば再利用）
         mask_file = board.top_mask_file if side == 'Top' else board.bot_mask_file
         mask_cache_attr = f"_cached_mask_{side.lower()}"
         if hasattr(board, mask_cache_attr):
@@ -553,11 +674,9 @@ def display_mask_results(results_list, board):
                 y_lines.extend(list(y) + [None])
             fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.3)', width=1), name='Outline', hoverinfo='skip'))
 
-        # ★ 追加: ガーバーのレジストデータ全体（緑色）
         if resist_gerber_poly and not resist_gerber_poly.is_empty:
             add_poly_trace(fig, resist_gerber_poly, 'rgba(0, 160, 0, 0.28)', f'{side} Solder Mask (Gerber)', 'rgba(0, 210, 0, 0.65)')
 
-        # 認識済みSMDパッド（水色枠）とメタルマスク開口（白）
         add_multi_poly_trace(fig, all_pad_polys, 'rgba(0, 200, 255, 0.2)', f'{side} SMD Pad (Detected)', 'rgba(0, 200, 255, 0.7)')
         add_multi_poly_trace(fig, all_mm_polys, 'rgba(220, 220, 220, 0.5)', f'{side} Paste Mask Raw/Panel', 'rgba(255, 255, 255, 0.9)')
 
@@ -586,7 +705,7 @@ def display_mask_results(results_list, board):
                     for pt in pts:
                         err_xs.append(pt[0])
                         err_ys.append(pt[1])
-                        err_texts.append(f"{side}面エラー (詳細: 画面上のテキスト参照)")
+                        err_texts.append(f"{side}面エラー (詳細: 右側パネル参照)")
 
         add_multi_poly_trace(fig, debug_polys_all, 'rgba(255, 0, 255, 0.2)', 'エラー検出領域/禁止帯', 'magenta')
 
@@ -601,102 +720,117 @@ def display_mask_results(results_list, board):
             xaxis_title="X (mm)", yaxis_title="Y (mm)",
             yaxis=dict(scaleanchor="x", scaleratio=1),
             plot_bgcolor='black', paper_bgcolor='black',
-            font=dict(color='white'), height=850,
-            margin=dict(l=0, r=0, t=60, b=0),
+            font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
+            margin=dict(l=0, r=0, t=55, b=0),
             dragmode='pan',
             legend=_COMMON_LEGEND_LAYOUT
         )
         st.plotly_chart(
             fig,
             use_container_width=True,
-            config={'scrollZoom': True, 'displaylogo': False}
+            config={'scrollZoom': True, 'displaylogo': False},
+            key=f"chart_{pane_key}",
         )
-
-    st.subheader("レジスト開口 ＆ メタルマスク照合ビューワー")
 
     tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
 
     with tab_top:
-        _plot_mask_layer("Top")
+        pane_key = "mask_top"
+        col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
+        with col_map:
+            _plot_mask_layer("Top", pane_key)
+        with col_panel:
+            _render_rule_navigator_panel(results_list, pane_key=pane_key, side="Top")
 
     with tab_bot:
-        _plot_mask_layer("Bottom")
+        pane_key = "mask_bot"
+        col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
+        with col_map:
+            _plot_mask_layer("Bottom", pane_key)
+        with col_panel:
+            _render_rule_navigator_panel(results_list, pane_key=pane_key, side="Bottom")
 
 
 def display_pattern_results(results_list, board):
-    st.header("パターンチェック結果")
     if not results_list:
         return
-    _render_rule_results(results_list)
 
     tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
     for side, tab in zip(["Top", "Bottom"], [tab_top, tab_bot]):
         with tab:
-            fig = go.Figure()
+            pane_key = f"pattern_{side.lower()}"
+            col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
 
-            if board.outline_lines:
-                x_lines, y_lines = [], []
-                for line in board.outline_lines:
-                    x, y = line.xy
-                    x_lines.extend(list(x) + [None])
-                    y_lines.extend(list(y) + [None])
-                fig.add_trace(go.Scatter(
-                    x=x_lines, y=y_lines, mode='lines',
-                    line=dict(color='rgba(255,255,255,0.4)', width=1),
-                    name='Outline', hoverinfo='skip'
-                ))
+            with col_map:
+                fig = go.Figure()
 
-            pt_poly = getattr(board, f"_cached_pt_{side.lower()}", None)
-            if pt_poly and not pt_poly.is_empty:
-                add_poly_trace(fig, pt_poly, 'rgba(210, 105, 30, 0.5)', f'{side} Pattern', 'rgba(210, 105, 30, 0.8)')
+                if board.outline_lines:
+                    x_lines, y_lines = [], []
+                    for line in board.outline_lines:
+                        x, y = line.xy
+                        x_lines.extend(list(x) + [None])
+                        y_lines.extend(list(y) + [None])
+                    fig.add_trace(go.Scatter(
+                        x=x_lines, y=y_lines, mode='lines',
+                        line=dict(color='rgba(255,255,255,0.4)', width=1),
+                        name='Outline', hoverinfo='skip'
+                    ))
 
-            debug_polys_all = []
-            err_xs, err_ys, err_texts = [], [], []
+                pt_poly = getattr(board, f"_cached_pt_{side.lower()}", None)
+                if pt_poly and not pt_poly.is_empty:
+                    add_poly_trace(fig, pt_poly, 'rgba(210, 105, 30, 0.5)', f'{side} Pattern', 'rgba(210, 105, 30, 0.8)')
 
-            for r in results_list:
-                layer_info = r.get('layer_data', {}).get(side, {})
+                debug_polys_all = []
+                err_xs, err_ys, err_texts = [], [], []
 
-                dps = layer_info.get('debug_polys', [])
-                if dps:
-                    debug_polys_all.extend(dps)
+                for r in results_list:
+                    layer_info = r.get('layer_data', {}).get(side, {})
 
-                pts = layer_info.get('error_pts', [])
-                all_errs = r.get('errors', [])
-                side_prefix = f"【{side}面】"
+                    dps = layer_info.get('debug_polys', [])
+                    if dps:
+                        debug_polys_all.extend(dps)
 
-                if pts and len(pts) == len([e for e in all_errs if side_prefix in e]):
-                    side_errs = [e for e in all_errs if side_prefix in e]
-                    for pt, txt in zip(pts, side_errs):
-                        err_xs.append(pt[0])
-                        err_ys.append(pt[1])
-                        err_texts.append(txt)
-                elif pts:
-                    for pt in pts:
-                        err_xs.append(pt[0])
-                        err_ys.append(pt[1])
-                        err_texts.append(f"{side}面エラー (詳細: 画面上のテキスト参照)")
+                    pts = layer_info.get('error_pts', [])
+                    all_errs = r.get('errors', [])
+                    side_prefix = f"【{side}面】"
 
-            if debug_polys_all:
-                add_multi_poly_trace(fig, debug_polys_all, 'rgba(255, 0, 255, 0.4)', '判定領域 (デバッグ用)', 'magenta')
+                    if pts and len(pts) == len([e for e in all_errs if side_prefix in e]):
+                        side_errs = [e for e in all_errs if side_prefix in e]
+                        for pt, txt in zip(pts, side_errs):
+                            err_xs.append(pt[0])
+                            err_ys.append(pt[1])
+                            err_texts.append(txt)
+                    elif pts:
+                        for pt in pts:
+                            err_xs.append(pt[0])
+                            err_ys.append(pt[1])
+                            err_texts.append(f"{side}面エラー (詳細: 右側パネル参照)")
 
-            if err_xs:
-                fig.add_trace(go.Scatter(
-                    x=err_xs, y=err_ys, mode='markers',
-                    marker=dict(color='red', size=14, symbol='x', line=dict(width=3, color='red')),
-                    name='パターンエラー', hoverinfo='text', hovertext=err_texts
-                ))
+                if debug_polys_all:
+                    add_multi_poly_trace(fig, debug_polys_all, 'rgba(255, 0, 255, 0.4)', '判定領域 (デバッグ用)', 'magenta')
 
-            fig.update_layout(
-                xaxis_title="X (mm)", yaxis_title="Y (mm)",
-                yaxis=dict(scaleanchor="x", scaleratio=1),
-                plot_bgcolor='black', paper_bgcolor='black',
-                font=dict(color='white'), height=850,
-                margin=dict(l=0, r=0, t=60, b=0),
-                dragmode='pan',
-                legend=_COMMON_LEGEND_LAYOUT
-            )
-            st.plotly_chart(
-                fig,
-                use_container_width=True,
-                config={'scrollZoom': True, 'displaylogo': False}
-            )
+                if err_xs:
+                    fig.add_trace(go.Scatter(
+                        x=err_xs, y=err_ys, mode='markers',
+                        marker=dict(color='red', size=14, symbol='x', line=dict(width=3, color='red')),
+                        name='パターンエラー', hoverinfo='text', hovertext=err_texts
+                    ))
+
+                fig.update_layout(
+                    xaxis_title="X (mm)", yaxis_title="Y (mm)",
+                    yaxis=dict(scaleanchor="x", scaleratio=1),
+                    plot_bgcolor='black', paper_bgcolor='black',
+                    font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
+                    margin=dict(l=0, r=0, t=55, b=0),
+                    dragmode='pan',
+                    legend=_COMMON_LEGEND_LAYOUT
+                )
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    config={'scrollZoom': True, 'displaylogo': False},
+                    key=f"chart_{pane_key}",
+                )
+
+            with col_panel:
+                _render_rule_navigator_panel(results_list, pane_key=pane_key, side=side)

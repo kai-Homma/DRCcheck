@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 import streamlit as st
 import pandas as pd
 
@@ -21,13 +22,15 @@ from viewer import (
 
 from history_manager import (
     HistoryManager,
-    apply_common_sidebar_style_and_nav,
+    render_top_nav_header,
     capture_plotly_figs,
     snapshot_uploaded_files,
     infer_board_code_from_files,
+    format_category_tab_label,
+    render_unified_kpi_bar,
 )
 
-st.set_page_config(layout="wide", page_title="DRCチェッカー - 検査")
+st.set_page_config(layout="wide", page_title="DRCチェッカー - 検査", initial_sidebar_state="collapsed")
 
 # 共有URL (?job_id=xxx) がトップページに直接アクセスされた場合は履歴ページへ自動転送
 if hasattr(st, "query_params") and st.query_params.get("job_id"):
@@ -36,10 +39,23 @@ if hasattr(st, "query_params") and st.query_params.get("job_id"):
 
 hm = HistoryManager(base_dir="data_store")
 
-# サイドバーのコンパクト化CSS適用 & 最上部「検査」「履歴」ナビ表示
-apply_common_sidebar_style_and_nav()
+# サイドバー廃止・最上部「検査」「履歴」切替ヘッダーバー表示
+render_top_nav_header(active_page="inspect", page_subtitle="新規検査・バージョン更新チェック")
 
-st.title("DRCシステム（検査）")
+
+def _match_layer_token(stem: str, tokens: list[str]) -> bool:
+    """
+    拡張子を除いたファイル名(stem)の末尾、または区切り文字(_ / -)単位で層コードに一致するか判定する。
+    例: mm1.pho / BM220_mm1.pho / mm1_rev2.pho -> True
+        mm1dm.pho / BM220_sold.gbr -> False
+    """
+    for tok in tokens:
+        if stem.endswith(tok):
+            return True
+        if re.search(rf"(?:^|[_\-]){re.escape(tok)}(?:$|[_\-])", stem):
+            return True
+    return False
+
 
 # =========================================================
 # 再検査（バージョン更新）コンテキストの取得
@@ -59,15 +75,11 @@ factory_idx = 1 if def_factory == "東莞" else 0
 inherit_prev_files = False
 if recheck_ctx:
     with st.container(border=True):
-        rc1, rc2 = st.columns([4.5, 1.2])
+        rc1, rc2 = st.columns([4.8, 1.2])
         with rc1:
             st.markdown(
-                f"### バージョン更新（再検査）モード: `{recheck_ctx['board_code']}` "
-                f"（前回 `{recheck_ctx['prev_revision']}` -> 今回 **`{recheck_ctx['next_revision']}`**）"
-            )
-            st.caption(
-                f"親ジョブID: `{recheck_ctx['parent_job_id']}` ｜ "
-                f"前回のオフセット・面付け・Vカット・工場設定を自動で引き継いでいます。"
+                f"**バージョン更新（再検査）モード**: `{recheck_ctx['board_code']}` "
+                f"（前回 `{recheck_ctx['prev_revision']}` -> 今回 **`{recheck_ctx['next_revision']}`** ｜ 親ID: `{recheck_ctx['parent_job_id']}`）"
             )
             inherit_prev_files = st.checkbox(
                 "未アップロードの層は前回バージョンのファイルを自動で引き継ぐ（一部ガーバーのみ修正した場合に便利）",
@@ -75,154 +87,144 @@ if recheck_ctx:
                 key="chk_inherit_prev_files",
             )
         with rc2:
-            if st.button("✖ 再検査モードを解除", use_container_width=True):
+            if st.button("✖ 再検査を解除", use_container_width=True):
                 st.session_state.pop("recheck_context", None)
                 st.session_state.pop("inspection_cache", None)
                 st.rerun()
 
 # =========================================================
-# サイドバー設定（コンパクト配置）
+# メイン上部：検査データ・条件設定パネル（検査完了後は自動で折りたたみ）
 # =========================================================
-with st.sidebar:
-    st.markdown('<div class="sb-sec-title">ファイル設定</div>', unsafe_allow_html=True)
-    uploaded_files = st.file_uploader(
-        "設計データ群",
-        type=["asc", "art", "gbr", "gto", "gts", "gbo", "gbs", "gtp", "gbp", "pho", "mm1", "mm2", "drl"],
-        accept_multiple_files=True,
-    )
+is_running_or_cached = bool(st.session_state.get("trigger_new_run")) or ("inspection_cache" in st.session_state)
 
-    st.markdown("---")
-    st.markdown('<div class="sb-sec-title">ガーバー表示オフセット</div>', unsafe_allow_html=True)
-    off_c1, off_c2 = st.columns(2)
-    with off_c1:
-        offset_x = st.number_input("X軸 (mm)", value=def_offset_x, step=1.0, format="%.1f")
-    with off_c2:
-        offset_y = st.number_input("Y軸 (mm)", value=def_offset_y, step=1.0, format="%.1f")
+with st.expander("検査データ・条件設定", expanded=(not is_running_or_cached)):
+    cfg_left, cfg_right = st.columns([1.45, 1.55])
 
-    st.markdown("---")
-    st.markdown('<div class="sb-sec-title">面付け・Vカット設定</div>', unsafe_allow_html=True)
-    col1, col2 = st.columns(2)
-    with col1:
-        panels_x = st.number_input("面付け数 (X)", min_value=1, value=def_panels_x, step=1)
-        vcut_v = st.number_input("Vカット (縦)", min_value=0, value=def_vcut_v, step=1)
-    with col2:
-        panels_y = st.number_input("面付け数 (Y)", min_value=1, value=def_panels_y, step=1)
-        vcut_h = st.number_input("Vカット (横)", min_value=0, value=def_vcut_h, step=1)
+    with cfg_left:
+        uploaded_files = st.file_uploader(
+            "設計データ群（.asc / .pho / .gbr / .drl 等をまとめてドラッグ＆ドロップ）",
+            type=["asc", "art", "gbr", "gto", "gts", "gbo", "gbs", "gtp", "gbp", "pho", "mm1", "mm2", "drl"],
+            accept_multiple_files=True,
+        )
 
-    st.markdown("---")
-    st.markdown('<div class="sb-sec-title">製造拠点設定</div>', unsafe_allow_html=True)
-    factory = st.radio("製造工場", ["秋田", "東莞"], index=factory_idx, horizontal=True)
+    with cfg_right:
+        p_c1, p_c2, p_c3, p_c4 = st.columns(4)
+        with p_c1:
+            offset_x = st.number_input("オフセット X (mm)", value=def_offset_x, step=1.0, format="%.1f")
+            offset_y = st.number_input("オフセット Y (mm)", value=def_offset_y, step=1.0, format="%.1f")
+        with p_c2:
+            panels_x = st.number_input("面付け数 (X)", min_value=1, value=def_panels_x, step=1)
+            panels_y = st.number_input("面付け数 (Y)", min_value=1, value=def_panels_y, step=1)
+        with p_c3:
+            vcut_v = st.number_input("Vカット (縦)", min_value=0, value=def_vcut_v, step=1)
+            vcut_h = st.number_input("Vカット (横)", min_value=0, value=def_vcut_h, step=1)
+        with p_c4:
+            factory = st.radio("製造工場", ["秋田", "東莞"], index=factory_idx, horizontal=True)
+            st.write("")
+            start_clicked = st.button("▶ 検査開始", type="primary", use_container_width=True)
+            if start_clicked:
+                st.session_state["trigger_new_run"] = True
+                st.session_state.pop("inspection_cache", None)
+                st.session_state.pop("saved_job_id", None)
 
-    st.markdown("---")
-    start_clicked = st.button("検査開始", type="primary", use_container_width=True)
-    if start_clicked:
-        st.session_state["trigger_new_run"] = True
-        st.session_state.pop("inspection_cache", None)
-        st.session_state.pop("saved_job_id", None)
+    # ファイル自動振り分け（stem末尾・区切り文字判定で mm1dm 等の派生図面誤認識を防止）
+    slot_files = {
+        "asc": None,
+        "top_silk": None,
+        "top_mask": None,
+        "bot_silk": None,
+        "bot_mask": None,
+        "top_pattern": None,
+        "bot_pattern": None,
+        "outline": None,
+        "top_mm": None,
+        "bot_mm": None,
+        "drill": None,
+    }
 
-# =========================================================
-# ファイル自動振り分け（pt最大番号をはんだ面自動認識 + 内層・drl保持 + 再検査引き継ぎ）
-# =========================================================
-slot_files = {
-    "asc": None,
-    "top_silk": None,
-    "top_mask": None,
-    "bot_silk": None,
-    "bot_mask": None,
-    "top_pattern": None,
-    "bot_pattern": None,
-    "outline": None,
-    "top_mm": None,
-    "bot_mm": None,
-    "drill": None,
-}
+    pt_layers = {}
 
-pt_layers = {}  # {層番号(int): UploadedFile}
+    if uploaded_files:
+        for f in uploaded_files:
+            name = f.name.lower()
+            stem = Path(name).stem
 
-if uploaded_files:
-    for f in uploaded_files:
-        name = f.name.lower()
-        if name.endswith(".asc"):
-            slot_files["asc"] = f
-        elif name.endswith(".drl"):
-            slot_files["drill"] = f
-        elif "mm1" in name or name.endswith(".gtp"):
-            slot_files["top_mm"] = f
-        elif "mm2" in name or name.endswith(".gbp"):
-            slot_files["bot_mm"] = f
-        elif name.endswith(".gto") or any(k in name for k in ["sst", "top_silk", "topsilk", "silkt", "si1"]):
-            slot_files["top_silk"] = f
-        elif name.endswith(".gts") or any(k in name for k in ["smt", "top_mask", "topmask", "maskt", "sr1"]):
-            slot_files["top_mask"] = f
-        elif name.endswith(".gbo") or any(k in name for k in ["ssb", "bot_silk", "botsilk", "silkb", "si2"]):
-            slot_files["bot_silk"] = f
-        elif name.endswith(".gbs") or any(k in name for k in ["smb", "bot_mask", "botmask", "maskb", "sr2"]):
-            slot_files["bot_mask"] = f
-        elif "ol" in name:
-            slot_files["outline"] = f
-        else:
-            m_pt = re.search(r"pt(\d+)", name)
-            if m_pt:
-                pt_layers[int(m_pt.group(1))] = f
+            if name.endswith(".asc"):
+                slot_files["asc"] = f
+            elif name.endswith(".drl"):
+                slot_files["drill"] = f
+            elif name.endswith(".gtp") or _match_layer_token(stem, ["mm1"]):
+                slot_files["top_mm"] = f
+            elif name.endswith(".gbp") or _match_layer_token(stem, ["mm2"]):
+                slot_files["bot_mm"] = f
+            elif name.endswith(".gto") or _match_layer_token(stem, ["sst", "top_silk", "topsilk", "silkt", "si1"]):
+                slot_files["top_silk"] = f
+            elif name.endswith(".gts") or _match_layer_token(stem, ["smt", "top_mask", "topmask", "maskt", "sr1"]):
+                slot_files["top_mask"] = f
+            elif name.endswith(".gbo") or _match_layer_token(stem, ["ssb", "bot_silk", "botsilk", "silkb", "si2"]):
+                slot_files["bot_silk"] = f
+            elif name.endswith(".gbs") or _match_layer_token(stem, ["smb", "bot_mask", "botmask", "maskb", "sr2"]):
+                slot_files["bot_mask"] = f
+            elif _match_layer_token(stem, ["ol", "outline"]):
+                slot_files["outline"] = f
+            else:
+                m_pt = re.search(r"(?:^|[_\-])pt(\d+)(?:$|[_\-])", stem) or re.search(r"pt(\d+)$", stem)
+                if m_pt:
+                    pt_layers[int(m_pt.group(1))] = f
 
-    # パターン層の自動割り当て: pt1 -> Top、最大番号(pt2/pt4/pt6等) -> Bottom、中間層 -> inner_ptN としてZIP保存用に保持
-    if pt_layers:
-        if 1 in pt_layers:
-            slot_files["top_pattern"] = pt_layers[1]
-        other_nums = sorted(n for n in pt_layers.keys() if n > 1)
-        if other_nums:
-            bot_num = max(other_nums)
-            slot_files["bot_pattern"] = pt_layers[bot_num]
-            for inner_num in other_nums:
-                if inner_num != bot_num:
-                    slot_files[f"inner_pt{inner_num}"] = pt_layers[inner_num]
+        if pt_layers:
+            if 1 in pt_layers:
+                slot_files["top_pattern"] = pt_layers[1]
+            other_nums = sorted(n for n in pt_layers.keys() if n > 1)
+            if other_nums:
+                bot_num = max(other_nums)
+                slot_files["bot_pattern"] = pt_layers[bot_num]
+                for inner_num in other_nums:
+                    if inner_num != bot_num:
+                        slot_files[f"inner_pt{inner_num}"] = pt_layers[inner_num]
 
-inherited_slots = set()
-if recheck_ctx and inherit_prev_files:
-    prev_files = recheck_ctx.get("prev_files", {})
-    for slot_key, prev_f in prev_files.items():
-        if slot_files.get(slot_key) is None:
-            slot_files[slot_key] = prev_f
-            inherited_slots.add(slot_key)
+    inherited_slots = set()
+    if recheck_ctx and inherit_prev_files:
+        prev_files = recheck_ctx.get("prev_files", {})
+        for slot_key, prev_f in prev_files.items():
+            if slot_files.get(slot_key) is None:
+                slot_files[slot_key] = prev_f
+                inherited_slots.add(slot_key)
 
-# 検出された層数（保存フォームのデフォルト値に使用）
-detected_layer_count = max(pt_layers.keys()) if pt_layers else 2
+    detected_layer_count = max(pt_layers.keys()) if pt_layers else 2
 
-if any(slot_files.values()):
-    with st.sidebar:
-        with st.expander("ファイル認識結果"):
-            label_defs = [
-                ("ASC", "asc"),
-                ("Top Silk", "top_silk"),
-                ("Top Mask", "top_mask"),
-                ("Top MM (mm1)", "top_mm"),
-                ("Bot Silk", "bot_silk"),
-                ("Bot Mask", "bot_mask"),
-                ("Bot MM (mm2)", "bot_mm"),
-                ("Top Pattern", "top_pattern"),
-                ("Bot Pattern", "bot_pattern"),
-                ("Outline (ol)", "outline"),
-                ("Drill (drl)", "drill"),
-            ]
-            # 内層ファイルがあれば認識結果に追加表示
-            inner_keys = sorted(k for k in slot_files.keys() if k.startswith("inner_pt"))
-            for ik in inner_keys:
-                label_defs.append((f"Inner ({ik.replace('inner_', '')})", ik))
+    if any(slot_files.values()):
+        label_defs = [
+            ("ASC", "asc"),
+            ("Outline", "outline"),
+            ("Top Silk", "top_silk"),
+            ("Bot Silk", "bot_silk"),
+            ("Top Mask", "top_mask"),
+            ("Bot Mask", "bot_mask"),
+            ("Top MM", "top_mm"),
+            ("Bot MM", "bot_mm"),
+            ("Top Pattern", "top_pattern"),
+            ("Bot Pattern", "bot_pattern"),
+            ("Drill", "drill"),
+        ]
+        inner_keys = sorted(k for k in slot_files.keys() if k.startswith("inner_pt"))
+        for ik in inner_keys:
+            label_defs.append((f"Inner({ik.replace('inner_', '')})", ik))
 
-            for disp_name, sk in label_defs:
-                if slot_files.get(sk) is None:
-                    status_txt = "未選択"
-                elif sk in inherited_slots:
-                    status_txt = f"前回引き継ぎ ({slot_files[sk].name})"
+        badges = []
+        for disp_name, sk in label_defs:
+            if slot_files.get(sk) is not None:
+                if sk in inherited_slots:
+                    badges.append(f"🔄 {disp_name}: `{slot_files[sk].name}`")
                 else:
-                    status_txt = f"🟢 ({slot_files[sk].name})"
-                st.write(f"- {disp_name}: {status_txt}")
+                    badges.append(f"🟢 {disp_name}: `{slot_files[sk].name}`")
+        st.caption("認識ファイル: " + " ｜ ".join(badges))
 
 
 # =========================================================
-# 「結果確認・保存」タブの中身を描画するヘルパー
+# 集計ヘルパー ＆ 「結果確認・保存」タブ描画
 # =========================================================
-TAB_LABELS = [
+BASE_TAB_LABELS = [
     "抽出データ確認",
     "外形チェック",
     "部品配置チェック",
@@ -234,9 +236,7 @@ TAB_LABELS = [
 ]
 
 
-def _render_result_confirmation_and_save_tab(cache_bundle: dict):
-    results_by_cat = cache_bundle["results_by_cat"]
-
+def _compute_overall_stats(results_by_cat: dict):
     cat_names = [
         ("outline", "外形チェック"),
         ("placement", "部品配置チェック"),
@@ -244,7 +244,6 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict):
         ("mask", "メタルマスクチェック"),
         ("pattern", "パターンチェック"),
     ]
-
     total_pass = total_fail = total_skip = total_err_items = 0
     summary_rows = []
     failed_rule_details = []
@@ -263,7 +262,7 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict):
 
         summary_rows.append({
             "検査カテゴリ": cat_label,
-            "判定": "🔴 FAIL" if c_fail > 0 else ("🟢 PASS" if c_pass > 0 else "- SKIP"),
+            "判定": "🔴 FAIL" if c_fail > 0 else ("🟢 PASS" if c_pass > 0 else "⏭️ SKIP"),
             "PASSルール数": c_pass,
             "FAILルール数": c_fail,
             "SKIPルール数": c_skip,
@@ -279,45 +278,57 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict):
                     "違反件数": len(r.get("errors") or []),
                 })
 
-    st.subheader("全体検査結果サマリー")
+    return {
+        "overall_status": "PASS" if total_fail == 0 else "FAIL",
+        "total_pass": total_pass,
+        "total_fail": total_fail,
+        "total_skip": total_skip,
+        "total_err_items": total_err_items,
+        "summary_rows": summary_rows,
+        "failed_rule_details": failed_rule_details,
+    }
 
-    prev_sum = (recheck_ctx or {}).get("prev_summary")
-    if recheck_ctx and prev_sum:
-        prev_fail_rules = int(prev_sum.get("fail_count", 0))
-        prev_err_items = int(prev_sum.get("total_error_items", 0))
-        diff_rules = total_fail - prev_fail_rules
-        diff_items = total_err_items - prev_err_items
 
-        st.caption(f"前回バージョン（`{recheck_ctx['prev_revision']}`）との比較")
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric(
-            "総合判定",
-            "🟢 PASS" if total_fail == 0 else "🔴 FAIL",
-            delta=f"前回: {prev_sum.get('overall_status', '-')}",
-            delta_color="off",
+def _build_dynamic_tab_labels(results_by_cat: dict) -> list:
+    overall_st = _compute_overall_stats(results_by_cat)["overall_status"]
+    confirm_badge = "🟢" if overall_st == "PASS" else "🔴"
+    return [
+        "抽出データ確認",
+        format_category_tab_label("外形チェック", results_by_cat.get("outline")),
+        format_category_tab_label("部品配置チェック", results_by_cat.get("placement")),
+        format_category_tab_label("シルクチェック", results_by_cat.get("silk")),
+        format_category_tab_label("メタルマスクチェック", results_by_cat.get("mask")),
+        format_category_tab_label("パターンチェック", results_by_cat.get("pattern")),
+        "ガーバービューワー",
+        f"結果確認・保存 {confirm_badge}",
+    ]
+
+
+def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: bool = True):
+    stats_info = _compute_overall_stats(cache_bundle["results_by_cat"])
+    board_data = cache_bundle["board_data"]
+
+    if show_top_kpi:
+        prev_sum = (recheck_ctx or {}).get("prev_summary")
+        prev_lbl = (recheck_ctx or {}).get("prev_revision", "前回")
+        render_unified_kpi_bar(
+            overall_status=stats_info["overall_status"],
+            fail_rules=stats_info["total_fail"],
+            total_err_items=stats_info["total_err_items"],
+            pass_rules=stats_info["total_pass"],
+            skip_rules=stats_info["total_skip"],
+            board_width=float(getattr(board_data, "width", 0.0)),
+            board_height=float(getattr(board_data, "height", 0.0)),
+            panels_x=int(getattr(board_data, "panels_x", 1)),
+            panels_y=int(getattr(board_data, "panels_y", 1)),
+            prev_summary=prev_sum if recheck_ctx else None,
+            prev_label=prev_lbl,
         )
-        m2.metric(
-            "NGルール数",
-            f"{total_fail} 件",
-            delta=f"{diff_rules:+d} 件 (前回: {prev_fail_rules}件)",
-            delta_color="inverse",
-        )
-        m3.metric(
-            "NG箇所数 (合計)",
-            f"{total_err_items} 箇所",
-            delta=f"{diff_items:+d} 箇所 (前回: {prev_err_items}箇所)",
-            delta_color="inverse",
-        )
-        m4.metric("PASS / SKIP", f"{total_pass} / {total_skip} 件")
-    else:
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("総合判定", "🟢 PASS" if total_fail == 0 else "🔴 FAIL")
-        m2.metric("NGルール数", f"{total_fail} 件")
-        m3.metric("NG箇所数 (合計)", f"{total_err_items} 箇所")
-        m4.metric("PASS / SKIP", f"{total_pass} / {total_skip} 件")
 
-    st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+    st.subheader("カテゴリ別 検査結果サマリー")
+    st.dataframe(pd.DataFrame(stats_info["summary_rows"]), use_container_width=True, hide_index=True)
 
+    failed_rule_details = stats_info["failed_rule_details"]
     if failed_rule_details:
         with st.expander(f"🔴 NG（FAIL）となったルール一覧（{len(failed_rule_details)} ルール）", expanded=True):
             st.dataframe(pd.DataFrame(failed_rule_details), use_container_width=True, hide_index=True)
@@ -424,7 +435,7 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict):
 
 
 # =========================================================
-# メイン検査実行 & キャッシュ描画ロジック
+# メイン検査実行（プログレッシブ・レンダリング：終わった層から順次描画）
 # =========================================================
 if st.session_state.get("trigger_new_run"):
     st.session_state["trigger_new_run"] = False
@@ -474,7 +485,7 @@ if st.session_state.get("trigger_new_run"):
             tab_pattern,
             tab_gerber,
             tab_confirm,
-        ) = st.tabs(TAB_LABELS)
+        ) = st.tabs(BASE_TAB_LABELS)
 
         with tab_data:
             display_extracted_data(board_data)
@@ -530,7 +541,7 @@ if st.session_state.get("trigger_new_run"):
             display_gerber_viewer(board_data, files_snap)
 
         with tab_confirm:
-            _render_result_confirmation_and_save_tab(st.session_state["inspection_cache"])
+            _render_result_confirmation_and_save_tab(st.session_state["inspection_cache"], show_top_kpi=True)
 
         st.toast("すべての検査が完了しました。「結果確認・保存」タブから保存できます。")
 
@@ -538,7 +549,25 @@ elif "inspection_cache" in st.session_state:
     cache = st.session_state["inspection_cache"]
     board_data = cache["board_data"]
     res_map = cache["results_by_cat"]
+    stats_info = _compute_overall_stats(res_map)
 
+    prev_sum = (recheck_ctx or {}).get("prev_summary")
+    prev_lbl = (recheck_ctx or {}).get("prev_revision", "前回")
+    render_unified_kpi_bar(
+        overall_status=stats_info["overall_status"],
+        fail_rules=stats_info["total_fail"],
+        total_err_items=stats_info["total_err_items"],
+        pass_rules=stats_info["total_pass"],
+        skip_rules=stats_info["total_skip"],
+        board_width=float(getattr(board_data, "width", 0.0)),
+        board_height=float(getattr(board_data, "height", 0.0)),
+        panels_x=int(getattr(board_data, "panels_x", 1)),
+        panels_y=int(getattr(board_data, "panels_y", 1)),
+        prev_summary=prev_sum if recheck_ctx else None,
+        prev_label=prev_lbl,
+    )
+
+    dynamic_labels = _build_dynamic_tab_labels(res_map)
     (
         tab_data,
         tab_outline,
@@ -548,7 +577,7 @@ elif "inspection_cache" in st.session_state:
         tab_pattern,
         tab_gerber,
         tab_confirm,
-    ) = st.tabs(TAB_LABELS)
+    ) = st.tabs(dynamic_labels)
 
     with tab_data:
         display_extracted_data(board_data)
@@ -565,20 +594,39 @@ elif "inspection_cache" in st.session_state:
     with tab_gerber:
         display_gerber_viewer(board_data, cache["files_snapshot"])
     with tab_confirm:
-        _render_result_confirmation_and_save_tab(cache)
+        _render_result_confirmation_and_save_tab(cache, show_top_kpi=False)
 
 else:
-    st.markdown(
-        """
-        ### システムの使い方
+    st.subheader("システムの使い方")
 
-        1. **データのアップロード**
-           左側のサイドバー「設計データ群」に、基板データ（`.asc`, `.pho`(pt1〜pt4,si1,si2,sr1,sr2,mm1,mm2,ol), `.drl`）をまとめてドラッグ＆ドロップしてください。
+    with st.container(border=True):
+        st.markdown(
+            """
+            #### 1. 検査データの準備
+            * **ASCファイル（`.asc`）の出力方法**
+              PADS Layout のメニュー **「ファイル」＞「各種データ出力」** を開き、出力対象を **「全選択」** にして **「OK」** を押して出力してください。
+            * **ガーバーデータ（`.pho` / `.gbr` / `.drl` 等）の注意点**
+              ガーバーデータは **必ず「面付け前（単品状態）」のもの** を使用してください（面付け配置はシステム側で自動展開してチェックします）。
 
-        2. **各種設定の入力・検査開始**
-           サイドバーで「ガーバー表示オフセット」「面付け・Vカット設定」「製造拠点設定」を指定し、**「検査開始」** をクリックします。
+            ---
 
-        3. **結果確認・保存・バージョン管理**
-           検査完了後、右端の **「結果確認・保存」** タブで全体サマリーを確認し、必要事項を入力して保存すると、左上メニューの **「履歴」** ページで社内共有や修正後の再検査（`Rev.1` -> `Rev.2`）が行えます。
-        """
-    )
+            #### 2. データのアップロード・条件設定・検査開始
+            1. 上部の **「検査データ・条件設定」** パネルに、`.asc` と各種ガーバーファイルをまとめてドラッグ＆ドロップします（ファイル名末尾の層コードから自動認識されます）。
+            2. **「オフセット（X/Y）」「面付け数・Vカット本数」「製造工場（秋田 / 東莞）」** を指定し、**「▶ 検査開始」** をクリックします。
+            3. 検査が完了した層（外形 → 部品配置 → シルク → メタルマスク → パターン）から順に結果と図面が表示されます。
+
+            ---
+
+            #### 3. 結果確認・データベース保存・URL共有
+            * 検査完了後、右端の **「結果確認・保存」** タブで全体サマリーを確認し、基板型番・バージョン（`Rev.1`）・担当者名などを入力して保存します。
+            * 保存後に発行される共有URL（`?job_id=...`）をブラウザからコピーして送ると、社内メンバーも同じ検査結果・図面を直接閲覧できます。
+
+            ---
+
+            #### 4. 履歴・バージョン管理・各種出力（上部ナビゲーション「履歴」）
+            * **修正版の再検査（バージョン管理）:** 履歴の詳細画面から **「修正版を再検査」** をクリックすると、前回の設定条件と未修正層のファイルを自動で引き継ぎ、`Rev.1` → `Rev.2` として前回比のNG増減を比較できます。
+            * **エラーレビュー記録:** 各NG項目に対して「要修正 / 許容・誤検知 / 特採 / 修正済」の判定とコメントをまとめて保存できます。
+            * **ガーバー差分比較:** 過去バージョンと最新バージョンのガーバーを重ね合わせ、パターンやパッドの追加・削除・移動を視覚的に確認できます。
+            * **実装図（DXF）＆部品リスト作成:** 「実装図作成」タブから子基板単体の2D CAD用実装指示図（`.dxf`）と、前回からの変更箇所を色分けした部品リストを生成できます。
+            """
+        )

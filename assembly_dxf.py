@@ -19,6 +19,7 @@ import plotly.graph_objects as go
 from shapely.geometry import Polygon, LineString, MultiLineString, Point, box
 from shapely.affinity import scale, rotate, translate
 from shapely.ops import unary_union, polygonize
+from history_manager import UNIFIED_MAP_HEIGHT
 
 from data_parser import build_board_data, parse_gerber_to_polygons
 
@@ -139,11 +140,12 @@ def _parse_gerber_coord_val(val_str: str, int_digits: int, dec_digits: int,
 
 def _sample_gerber_arc_pts(x0: float, y0: float, x1: float, y1: float,
                            ioff: float, joff: float, cw: bool, multi_quad: bool) -> list:
-    if multi_quad:
+    def _calc_multi_quad():
         cx, cy = x0 + ioff, y0 + joff
-        r = math.hypot(x0 - cx, y0 - cy)
-        if r < 1e-6:
-            return [(x0, y0), (x1, y1)]
+        r0 = math.hypot(x0 - cx, y0 - cy)
+        r1 = math.hypot(x1 - cx, y1 - cy)
+        if r0 < 1e-6:
+            return None
         a0 = math.atan2(y0 - cy, x0 - cx)
         a1 = math.atan2(y1 - cy, x1 - cx)
         if math.hypot(x1 - x0, y1 - y0) < 1e-5 and (abs(ioff) > 1e-6 or abs(joff) > 1e-6):
@@ -156,9 +158,11 @@ def _sample_gerber_arc_pts(x0: float, y0: float, x1: float, y1: float,
             else:
                 if sweep <= 0:
                     sweep += 2.0 * math.pi
-    else:
+        return abs(r0 - r1), cx, cy, (r0 + r1) / 2.0, a0, sweep
+
+    def _calc_single_quad():
         ai, aj = abs(ioff), abs(joff)
-        best = None
+        best_sq = None
         for sx in (1.0, -1.0):
             for sy in (1.0, -1.0):
                 ccx, ccy = x0 + sx * ai, y0 + sy * aj
@@ -180,13 +184,34 @@ def _sample_gerber_arc_pts(x0: float, y0: float, x1: float, y1: float,
                     if sw > math.pi * 0.55:
                         continue
                 err = abs(r0 - r1)
-                if best is None or err < best[0]:
-                    best = (err, ccx, ccy, r0, aa0, sw)
-        if best is None:
-            return [(x0, y0), (x1, y1)]
-        _, cx, cy, r, a0, sweep = best
+                if best_sq is None or err < best_sq[0]:
+                    best_sq = (err, ccx, ccy, (r0 + r1) / 2.0, aa0, sw)
+        return best_sq
 
-    steps = max(8, int(math.ceil(abs(math.degrees(sweep)) / 8.0)))
+    chosen = None
+    if multi_quad:
+        mq = _calc_multi_quad()
+        if mq is not None and mq[0] <= max(0.02, mq[3] * 0.02):
+            chosen = mq
+        else:
+            sq = _calc_single_quad()
+            if sq is not None and (mq is None or sq[0] < mq[0]):
+                chosen = sq
+            else:
+                chosen = mq
+    else:
+        sq = _calc_single_quad()
+        if sq is not None and sq[0] <= max(0.02, sq[3] * 0.02):
+            chosen = sq
+        else:
+            mq = _calc_multi_quad()
+            chosen = mq if (mq is not None and (sq is None or mq[0] < sq[0])) else sq
+
+    if chosen is None:
+        return [(x0, y0), (x1, y1)]
+
+    _, cx, cy, r, a0, sweep = chosen
+    steps = max(8, int(math.ceil(abs(math.degrees(sweep)) / 6.0)))
     pts = [(x0, y0)]
     for k in range(1, steps):
         ang = a0 + sweep * (k / steps)
@@ -485,6 +510,15 @@ def _sample_pads_arc(x0: float, y0: float, beg_tenths: float, delta_tenths: floa
     if rx < 1e-9 or ry < 1e-9 or abs(delta_deg) < 1e-6:
         return [(x0, y0)]
 
+    # 始点 (x0, y0) が beg_deg 側か (beg_deg + delta_deg) 側かを確認して向きを揃える
+    a_start = math.radians(beg_deg)
+    a_end = math.radians(beg_deg + delta_deg)
+    d_start = math.hypot((cx + rx * math.cos(a_start)) - x0, (cy + ry * math.sin(a_start)) - y0)
+    d_end = math.hypot((cx + rx * math.cos(a_end)) - x0, (cy + ry * math.sin(a_end)) - y0)
+    if d_end < d_start - 1e-3:
+        beg_deg = beg_deg + delta_deg
+        delta_deg = -delta_deg
+
     steps = max(10, int(math.ceil(abs(delta_deg) / 6.0)))
     pts = [(x0, y0)]
     for s in range(1, steps):
@@ -660,16 +694,16 @@ def _build_label_bbox_on_board(ref_text: str, lbl_info: dict,
         y0, y1 = 0.0, text_h
 
     b = box(x0, y0, x1, y1).buffer(0.28)
-    if lbl_mirrored:
-        b = scale(b, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0))
     if abs(lbl_ori) > 1e-6:
         b = rotate(b, lbl_ori, origin=(0.0, 0.0), use_radians=False)
+    if lbl_mirrored:
+        b = scale(b, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0))
     b = translate(b, xoff=xloc, yoff=yloc)
 
-    if part_mirror:
-        b = scale(b, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0))
     if abs(part_ori) > 1e-6:
         b = rotate(b, part_ori, origin=(0.0, 0.0), use_radians=False)
+    if part_mirror:
+        b = scale(b, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0))
     b = translate(b, xoff=part_x, yoff=part_y)
     return b
 
@@ -961,7 +995,7 @@ def _parse_asc_decals_pads_and_attrs(asc_file_obj, board_components: dict):
                     for k in range(len(coords)):
                         c = coords[k]
                         x0, y0 = c[0] * sc, c[1] * sc
-                        if k < len(coords) - 1 and len(c) >= 8:
+                        if (k < len(coords) - 1 or p_type in ("CLOSED", "COPCLS")) and len(c) >= 8:
                             pts.extend(_sample_pads_arc(
                                 x0, y0, c[2], c[3],
                                 c[4] * sc, c[5] * sc, c[6] * sc, c[7] * sc,
@@ -991,7 +1025,7 @@ def _parse_asc_decals_pads_and_attrs(asc_file_obj, board_components: dict):
                     for k in range(len(coords)):
                         c = coords[k]
                         x0, y0 = c[0] * sc, c[1] * sc
-                        if k < len(coords) - 1 and len(c) >= 8:
+                        if (k < len(coords) - 1 or p_type in ("CLOSED", "COPCLS")) and len(c) >= 8:
                             pts.extend(_sample_pads_arc(
                                 x0, y0, c[2], c[3],
                                 c[4] * sc, c[5] * sc, c[6] * sc, c[7] * sc,
@@ -1138,12 +1172,12 @@ def _is_unmounted_component(comp: dict, extra_attrs: dict = None) -> tuple[bool,
 
 
 def _transform_local_pt(lx: float, ly: float, is_mirror: bool, ori_deg: float, ox: float, oy: float):
-    if is_mirror:
-        lx = -lx
     rad = math.radians(ori_deg)
     cos_a, sin_a = math.cos(rad), math.sin(rad)
     rx = lx * cos_a - ly * sin_a
     ry = lx * sin_a + ly * cos_a
+    if is_mirror:
+        rx = -rx
     return ox + rx, oy + ry
 
 
@@ -1151,10 +1185,10 @@ def _transform_local_geom(geom, is_mirror: bool, ori_deg: float, ox: float, oy: 
     if geom is None or geom.is_empty:
         return Polygon()
     g = geom
-    if is_mirror:
-        g = scale(g, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0))
     if abs(ori_deg) > 1e-6:
         g = rotate(g, ori_deg, origin=(0.0, 0.0), use_radians=False)
+    if is_mirror:
+        g = scale(g, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0))
     if abs(ox) > 1e-9 or abs(oy) > 1e-9:
         g = translate(g, xoff=ox, yoff=oy)
     if not g.is_valid:
@@ -1255,6 +1289,10 @@ def _build_updated_silk_highlight_zone(
     comp_silk_meta: list,
     updated_refs: set,
 ) -> Polygon:
+    """
+    更新された部品（updated_refs）に関係するシルクストローク群（RefDes文字・極性マーク・シルク枠）のみを抽出し、
+    変更のない隣接部品のシルクを巻き込まないように領域を構築する。
+    """
     if not silk_paths or not updated_refs or not comp_silk_meta:
         return Polygon()
 
@@ -1286,6 +1324,7 @@ def _build_updated_silk_highlight_zone(
     upd_body_union = unary_union(updated_body_polys) if updated_body_polys else Polygon()
     oth_body_union = unary_union(other_body_polys) if other_body_polys else Polygon()
 
+    # 更新部品の周辺シルク枠・極性マーク検出領域（他部品の本体・パッド上は除外）
     courtyard_zone = Polygon()
     if not upd_body_union.is_empty:
         courtyard_zone = upd_body_union.buffer(0.65)
@@ -1308,14 +1347,16 @@ def _build_updated_silk_highlight_zone(
 
     for cl_poly in cluster_polys:
         c_pt = cl_poly.centroid
+        # 1. 更新部品の RefDes ラベル領域に掛かる文字クラスタ全体を選択
         if not upd_lbl_union.is_empty and cl_poly.intersects(upd_lbl_union):
             if not oth_lbl_union.is_empty and oth_lbl_union.contains(c_pt) and not upd_lbl_union.contains(c_pt):
                 continue
             selected_zones.append(cl_poly.buffer(0.05))
             continue
 
+        # 2. 更新部品の周辺シルク枠・極性マークに掛かるクラスタを選択（他部品ラベル領域と重なるものは除外）
         if not courtyard_zone.is_empty and cl_poly.intersects(courtyard_zone):
-            if not oth_lbl_union.is_empty and oth_lbl_union.contains(c_pt):
+            if not oth_lbl_union.is_empty and (oth_lbl_union.contains(c_pt) or cl_poly.intersects(oth_lbl_union)):
                 continue
             selected_zones.append(cl_poly.buffer(0.05))
 
@@ -1539,16 +1580,53 @@ def _extract_single_job_views(hm, job_id: str, structured_hint: dict = None, mir
         if pt_nm not in tooling_types and dc_nm not in tooling_types:
             valid_comp_pts.append(Point(float(c.get("X", 0.0)), float(c.get("Y", 0.0))))
 
+    # 外形ガーバーを直接パースして円弧（G02/G03）を含む中心線を取得
+    ol_center_lines = []
+    if raw_files.get("outline") is not None:
+        raw_ol_chains = _parse_gerber_to_centerlines(raw_files.get("outline"))
+        for ch in raw_ol_chains:
+            shifted = [(pt[0] + ox, pt[1] + oy) for pt in ch]
+            if len(shifted) >= 2:
+                ls = LineString(shifted)
+                if ls.length > 1e-5:
+                    ol_center_lines.append(ls)
+
     base_poly = None
+    ref_child_poly = None
     if getattr(board, "child_polys", None):
         if valid_comp_pts:
-            base_poly = max(
+            ref_child_poly = max(
                 board.child_polys,
                 key=lambda cp: sum(1 for pt in valid_comp_pts if cp.buffer(0.5).contains(pt)),
             )
         else:
-            base_poly = board.child_polys[0]
-    elif getattr(board, "outline_lines", None):
+            ref_child_poly = board.child_polys[0]
+
+    # 円弧付き外形線から子基板ポリゴンを再構築（面付け時は ref_child_poly に一致する1枚を選択）
+    if ol_center_lines:
+        try:
+            ol_faces = [f for f in polygonize(unary_union(ol_center_lines)) if not f.is_empty and f.area > 1.0]
+        except Exception:
+            ol_faces = []
+        if ol_faces:
+            if ref_child_poly is not None and not ref_child_poly.is_empty:
+                # 面積・重なりが基準子基板と最も一致する円弧付き面を採用
+                base_poly = max(
+                    ol_faces,
+                    key=lambda f: f.intersection(ref_child_poly).area / max(f.union(ref_child_poly).area, 1e-6),
+                )
+            elif valid_comp_pts:
+                base_poly = max(
+                    ol_faces,
+                    key=lambda f: (sum(1 for pt in valid_comp_pts if f.buffer(0.5).contains(pt)), f.area),
+                )
+            else:
+                base_poly = max(ol_faces, key=lambda f: f.area)
+
+    if base_poly is None or base_poly.is_empty:
+        base_poly = ref_child_poly
+
+    if (base_poly is None or base_poly.is_empty) and getattr(board, "outline_lines", None):
         faces = list(polygonize(unary_union(board.outline_lines)))
         if faces:
             base_poly = max(
@@ -1578,15 +1656,23 @@ def _extract_single_job_views(hm, job_id: str, structured_hint: dict = None, mir
     width = max_x - min_x
     height = max_y - min_y
 
-    raw_board_outline_paths = _iter_linestrings(effective_board_poly.boundary)
-    if getattr(board, "outline_lines", None):
-        inner_zone = base_poly.buffer(-0.02)
-        boundary_guard = effective_board_poly.boundary.buffer(0.01)
-        if not inner_zone.is_empty:
-            for ol_line in board.outline_lines:
-                if ol_line.intersects(inner_zone):
-                    rem = ol_line.intersection(inner_zone).difference(boundary_guard)
-                    raw_board_outline_paths.extend(_iter_linestrings(rem))
+    # 基板外形線：円弧付きガーバー中心線を子基板領域でクリップして優先採用
+    raw_board_outline_paths = []
+    if ol_center_lines:
+        clip_ol_zone = base_poly.buffer(0.15)
+        ol_clipped = MultiLineString(ol_center_lines).intersection(clip_ol_zone)
+        raw_board_outline_paths = _iter_linestrings(ol_clipped)
+
+    if not raw_board_outline_paths:
+        raw_board_outline_paths = _iter_linestrings(effective_board_poly.boundary)
+        if getattr(board, "outline_lines", None):
+            inner_zone = base_poly.buffer(-0.02)
+            boundary_guard = effective_board_poly.boundary.buffer(0.01)
+            if not inner_zone.is_empty:
+                for ol_line in board.outline_lines:
+                    if ol_line.intersects(inner_zone):
+                        rem = ol_line.intersection(inner_zone).difference(boundary_guard)
+                        raw_board_outline_paths.extend(_iter_linestrings(rem))
 
     select_zone = base_poly.buffer(1.0)
     side_data = {
@@ -1936,13 +2022,8 @@ def build_assembly_drawing_bundle(hm, job_id: str, structured: dict,
             ol_same, ol_diff = _split_unchanged_and_updated_paths(
                 a_view["board_outline"], b_view["board_outline"], tol=0.02
             )
-            pad_same, pad_diff = _split_unchanged_and_updated_paths(
-                a_view["pads"], b_view["pads"], tol=0.015
-            )
-            silk_same, silk_diff = _split_unchanged_and_updated_paths(
-                a_view["silk"], b_view["silk"], tol=0.02
-            )
 
+            # 1. 更新部品の「実装部品外形」を青色へ
             comp_same, comp_diff = [], []
             for item in a_view["comp_items"]:
                 if item["ref"] in updated_refs:
@@ -1950,6 +2031,8 @@ def build_assembly_drawing_bundle(hm, job_id: str, structured: dict,
                 else:
                     comp_same.extend(item["prims"])
 
+            # 2. 更新部品に関係する「部品パッド」のみを青色へ
+            pad_same, pad_diff = list(a_view["pads"]), []
             upd_pad_polys = [
                 a_view["ref_pad_map"][r]
                 for r in updated_refs
@@ -1959,12 +2042,15 @@ def build_assembly_drawing_bundle(hm, job_id: str, structured: dict,
                 upd_pad_zone = unary_union(upd_pad_polys).buffer(0.03)
                 pad_same, pad_diff = _promote_zone_segments_to_diff(pad_same, pad_diff, upd_pad_zone)
 
+            # 3. 更新部品に関係する「シルク（RefDes文字・極性マーク・シルク枠）」のみを青色へ
+            silk_same, silk_diff = list(a_view["silk"]), []
             upd_silk_zone = _build_updated_silk_highlight_zone(
                 silk_same, a_view["comp_silk_meta"], updated_refs
             )
             if not upd_silk_zone.is_empty:
                 silk_same, silk_diff = _promote_zone_segments_to_diff(silk_same, silk_diff, upd_silk_zone)
 
+            # 4. ASC部品番号テキスト（REFDES層）も更新部品は青色へ
             ref_same, ref_diff = [], []
             for rd in a_view["refdes"]:
                 if rd["ref"] in updated_refs:
@@ -2156,8 +2242,8 @@ def _build_preview_figure(v_dict: dict, side_title: str, include_refdes: bool, h
         plot_bgcolor="white",
         paper_bgcolor="white",
         font=dict(color="black"),
-        height=760,
-        margin=dict(l=0, r=0, t=70, b=0),
+        height=UNIFIED_MAP_HEIGHT,
+        margin=dict(l=0, r=0, t=60, b=0),
         dragmode="pan",
         legend=_PREVIEW_LEGEND_LAYOUT,
     )
@@ -2165,7 +2251,7 @@ def _build_preview_figure(v_dict: dict, side_title: str, include_refdes: bool, h
 
 
 def _render_part_list_section(bundle: dict, current_job_id: str, before_jid_arg):
-    """実装図プレビューの下に表示する部品リスト（指定12列・未実装含む・属性変化セル水色強調）"""
+    """実装図プレビューの下に表示する部品リスト（指定12列・未実装含む・コピー対応）"""
     st.markdown("---")
     st.subheader("部品リスト")
 
@@ -2179,11 +2265,18 @@ def _render_part_list_section(bundle: dict, current_job_id: str, before_jid_arg)
     diff_cells_by_ref = bundle.get("diff_cells_by_ref") or {}
 
     only_changed = False
+    use_color_style = True
     if has_diff:
-        c_info, c_chk = st.columns([3.5, 1.5])
+        c_info, c_chk1, c_chk2 = st.columns([2.6, 1.2, 1.2])
         with c_info:
-            st.caption("比較基板から変化があった項目は**水色**で表示しています（未実装部品含む）。")
-        with c_chk:
+            st.caption("比較基板から変化があった項目は水色文字で表示（未実装部品含む）。Excelへコピーする際は色分けをOFFにするとそのままコピーできます。")
+        with c_chk1:
+            use_color_style = st.checkbox(
+                "変化箇所の色分け表示",
+                value=True,
+                key=f"assy_part_color_{current_job_id}_{before_jid_arg}",
+            )
+        with c_chk2:
             only_changed = st.checkbox(
                 "変化があった部品のみ表示",
                 value=False,
@@ -2202,9 +2295,9 @@ def _render_part_list_section(bundle: dict, current_job_id: str, before_jid_arg)
         st.info("比較基板から変化があった部品はありません。")
         return
 
-    df_parts = pd.DataFrame(display_rows, columns=PART_LIST_COLUMNS)
+    df_parts = pd.DataFrame(display_rows, columns=PART_LIST_COLUMNS).fillna("")
 
-    if has_diff:
+    if has_diff and use_color_style:
         def _highlight_changed_cells(data: pd.DataFrame) -> pd.DataFrame:
             styles = pd.DataFrame("", index=data.index, columns=data.columns)
             for idx, row in data.iterrows():
@@ -2212,7 +2305,7 @@ def _render_part_list_section(bundle: dict, current_job_id: str, before_jid_arg)
                 ch_cols = diff_cells_by_ref.get(ref, set())
                 for col in ch_cols:
                     if col in styles.columns:
-                        styles.at[idx, col] = "color: #00d4ff; font-weight: bold;"
+                        styles.at[idx, col] = "color: #38BDF8; font-weight: 600;"
             return styles
 
         styled_df = df_parts.style.apply(_highlight_changed_cells, axis=None).format(
@@ -2232,9 +2325,6 @@ def _render_part_list_section(bundle: dict, current_job_id: str, before_jid_arg)
         )
 
 
-# =========================================================
-# 7. Streamlit タブ描画エントリポイント（オンデマンド生成）
-# =========================================================
 def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
     st.subheader("実装指示図（子基板 DXF）作成・ダウンロード")
     st.caption(
@@ -2303,8 +2393,12 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
 
     if "_assy_dxf_cache" not in st.session_state:
         st.session_state["_assy_dxf_cache"] = {}
+    if "_assy_dxf_last_key" not in st.session_state:
+        st.session_state["_assy_dxf_last_key"] = {}
+
     cache_store = st.session_state["_assy_dxf_cache"]
-    cache_key = ("v5_part_list_cyan", current_job_id, before_jid_arg, mirror_bottom, include_refdes)
+    last_key_map = st.session_state["_assy_dxf_last_key"]
+    cache_key = ("v7_arc_botfix", current_job_id, before_jid_arg, mirror_bottom, include_refdes)
 
     if gen_clicked:
         with st.spinner("子基板の切り出し・前回バージョンとの属性/図形差分抽出・DXF生成を実行中..."):
@@ -2317,14 +2411,24 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
                     include_refdes=include_refdes,
                     before_job_id=before_jid_arg,
                 )
+                last_key_map[current_job_id] = cache_key
             except Exception as exc:
                 st.error(f"✖ 実装図の生成中にエラーが発生しました: {exc}")
                 return
 
     bundle = cache_store.get(cache_key)
+    is_stale = False
+    if not bundle and current_job_id in last_key_map:
+        bundle = cache_store.get(last_key_map[current_job_id])
+        if bundle:
+            is_stale = True
+
     if not bundle:
         st.info("必要な時に上の **「実装図（DXF）を生成する」** をクリックすると、プレビュー・DXFダウンロードボタン・部品リストが表示されます。")
         return
+
+    if is_stale:
+        st.warning("設定が変更されています。最新の条件を反映するには **「実装図（DXF）を生成する」** をクリックしてください。")
 
     b_code = re.sub(r'[\\/:*?"<>|]', "_", str(meta.get("board_code") or "board"))
     rev_str = re.sub(r'[\\/:*?"<>|]', "_", str(meta.get("revision") or "Rev1"))
@@ -2332,7 +2436,7 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
 
     diff_msg = ""
     if bundle["has_diff"]:
-        diff_msg = f" ｜ 前回比更新部品: **🔵 {bundle['updated_comp_count']} 点**（変更箇所は青色・部品リスト水色表示）"
+        diff_msg = f" ｜ 前回比更新部品: **🔵 {bundle['updated_comp_count']} 点**（変更箇所は青色・部品リスト水色文字表示）"
 
     st.success(
         f"🟢 実装図を生成しました ｜ 子基板サイズ: **{bundle['width']:.2f} × {bundle['height']:.2f} mm** ｜ "
@@ -2401,5 +2505,4 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
             key=f"assy_pv_bot_{current_job_id}_{before_jid_arg}_{int(mirror_bottom)}_{int(include_refdes)}",
         )
 
-    # 実装図の下に部品リスト（指定12列・未実装含む・属性変化セル水色強調）を表示
     _render_part_list_section(bundle, current_job_id, before_jid_arg)

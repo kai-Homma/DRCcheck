@@ -3,6 +3,7 @@ import math
 import tempfile
 import builtins
 import gerber
+from collections import defaultdict
 from shapely.geometry import LineString, Point, Polygon, MultiPolygon, box
 from shapely.affinity import translate, rotate, scale
 from shapely.ops import polygonize, unary_union
@@ -566,43 +567,176 @@ def parse_asc(asc_content, board):
     for k in unplaced_keys:
         del board.components[k]
 
+def _filter_external_vcut_annotations(outline_lines, gap_tol=0.15):
+    """
+    外形ガーバーの線分群から、基板シート外側に描かれた Vカット指示線・
+    "V" / "V-CUT" 等の注記テキスト線分を自動判定して除外する。
+    ※0.1mm以下の微小隙間(ルール10検出対象)がある外形線は残す。
+    """
+    if not outline_lines:
+        return []
+
+    pt_counts = defaultdict(int)
+    seg_endpoints = []
+    for idx, ln in enumerate(outline_lines):
+        coords = list(ln.coords)
+        if len(coords) < 2:
+            continue
+        p0 = (round(coords[0][0], 3), round(coords[0][1], 3))
+        p1 = (round(coords[-1][0], 3), round(coords[-1][1], 3))
+        pt_counts[p0] += 1
+        pt_counts[p1] += 1
+        seg_endpoints.append((coords[0], coords[-1], p0, p1, idx))
+
+    open_eps = []
+    for c0, c1, k0, k1, idx in seg_endpoints:
+        if pt_counts[k0] == 1:
+            open_eps.append((c0[0], c0[1], idx))
+        if pt_counts[k1] == 1:
+            open_eps.append((c1[0], c1[1], idx))
+
+    bridge_lines = []
+    for i in range(len(open_eps)):
+        x1, y1, idx1 = open_eps[i]
+        for j in range(i + 1, len(open_eps)):
+            x2, y2, idx2 = open_eps[j]
+            if idx1 == idx2:
+                continue
+            if abs(x1 - x2) <= gap_tol and abs(y1 - y2) <= gap_tol:
+                d = math.hypot(x1 - x2, y1 - y2)
+                if 1e-5 < d <= gap_tol:
+                    bridge_lines.append(LineString([(x1, y1), (x2, y2)]))
+
+    noded = unary_union(outline_lines + bridge_lines)
+    closed_polys = [p for p in polygonize(noded) if not p.is_empty and p.area > 0.05]
+    if not closed_polys:
+        return list(outline_lines)
+
+    buffered_union = unary_union([p.buffer(0.5) for p in closed_polys])
+    comp_polys = (
+        [buffered_union]
+        if buffered_union.geom_type == "Polygon"
+        else list(buffered_union.geoms)
+    )
+    max_comp_area = max(g.area for g in comp_polys)
+    valid_sheet_comps = [
+        g for g in comp_polys if g.area >= max(10.0, max_comp_area * 0.05)
+    ]
+    sheet_mask = unary_union(valid_sheet_comps)
+
+    board_polys = [p for p in closed_polys if p.intersects(sheet_mask)]
+    if not board_polys:
+        return list(outline_lines)
+
+    sheet_zone = unary_union(board_polys).buffer(0.05)
+
+    kept_lines = []
+    for ln in outline_lines:
+        total_len = ln.length
+        if total_len < 1e-6:
+            continue
+        inside_geom = ln.intersection(sheet_zone)
+        inside_len = inside_geom.length if not inside_geom.is_empty else 0.0
+
+        if inside_len >= total_len - 1e-3:
+            kept_lines.append(ln)
+        elif inside_len > 0.5:
+            if inside_geom.geom_type == "LineString":
+                kept_lines.append(inside_geom)
+            elif hasattr(inside_geom, "geoms"):
+                for g in inside_geom.geoms:
+                    if g.geom_type == "LineString" and g.length > 0.1:
+                        kept_lines.append(g)
+
+    return kept_lines if kept_lines else list(outline_lines)
+
+
+def _sample_outline_arc_primitive(p, scale_val):
+    """
+    gerber の Arc プリミティブを円弧ポリラインと (cx, cy, r) へ変換する。
+    - フルサークル (start == end) は丸穴/基準穴のため (None, (cx, cy, r)) を返し、外形線には含めない。
+    - 開いた円弧 (コーナーR・切り欠き等) は5度刻みでサンプリングした LineString を返す。
+    """
+    cx, cy = p.center[0] * scale_val, p.center[1] * scale_val
+    sx, sy = p.start[0] * scale_val, p.start[1] * scale_val
+    ex, ey = p.end[0] * scale_val, p.end[1] * scale_val
+    r_arc = math.hypot(sx - cx, sy - cy)
+    if r_arc < 1e-6 and hasattr(p, 'radius'):
+        r_arc = p.radius * scale_val
+
+    circle_info = (cx, cy, r_arc) if r_arc > 1e-5 else None
+
+    if math.hypot(ex - sx, ey - sy) < 1e-4:
+        return None, circle_info
+
+    start_angle = math.atan2(sy - cy, sx - cx)
+    end_angle = math.atan2(ey - cy, ex - cx)
+    if getattr(p, 'direction', '') == 'counterclockwise':
+        if end_angle <= start_angle:
+            end_angle += 2.0 * math.pi
+    else:
+        if start_angle <= end_angle:
+            start_angle += 2.0 * math.pi
+
+    sweep = end_angle - start_angle
+    steps = max(8, int(math.ceil(abs(math.degrees(sweep)) / 5.0)))
+    pts = [
+        (
+            cx + r_arc * math.cos(start_angle + sweep * (i / steps)),
+            cy + r_arc * math.sin(start_angle + sweep * (i / steps)),
+        )
+        for i in range(steps + 1)
+    ]
+    pts[0] = (sx, sy)
+    pts[-1] = (ex, ey)
+    return LineString(pts), circle_info
+
+
 def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
     raw_text = ol_file.getvalue().decode('utf-8-sig', errors='ignore')
     safe_text = raw_text.encode('ascii', errors='ignore').decode('ascii')
-    
+
     with tempfile.NamedTemporaryFile(delete=False, mode='w', encoding='ascii', suffix='.gbr') as tmp:
         tmp.write(safe_text)
         tmp_path = tmp.name
 
     try:
         cam = gerber.read(tmp_path)
-        lines, circles = [], []
-        x_coords, y_coords = [], []
-        
+        scale_val = 25.4 if cam.units == 'inch' else 1.0
+        raw_lines, circles = [], []
+
         for p in cam.primitives:
             p_type = type(p).__name__
-            if p_type in ['Line', 'Arc']:
-                x1, y1 = p.start
-                x2, y2 = p.end
-                if cam.units == 'inch':
-                    x1 *= 25.4; y1 *= 25.4; x2 *= 25.4; y2 *= 25.4
-                lines.append(LineString([(x1, y1), (x2, y2)]))
-                x_coords.extend([x1, x2])
-                y_coords.extend([y1, y2])
-            if p_type == 'Arc' and hasattr(p, 'radius') and hasattr(p, 'center'):
-                r, cx, cy = p.radius, p.center[0], p.center[1]
-                if cam.units == 'inch': r *= 25.4; cx *= 25.4; cy *= 25.4
-                circles.append((cx, cy, r))
+            if p_type == 'Line':
+                x1, y1 = p.start[0] * scale_val, p.start[1] * scale_val
+                x2, y2 = p.end[0] * scale_val, p.end[1] * scale_val
+                if math.hypot(x2 - x1, y2 - y1) > 1e-5:
+                    raw_lines.append(LineString([(x1, y1), (x2, y2)]))
+            elif p_type == 'Arc' and hasattr(p, 'center'):
+                arc_line, c_info = _sample_outline_arc_primitive(p, scale_val)
+                if arc_line is not None:
+                    raw_lines.append(arc_line)
+                if c_info is not None:
+                    circles.append(c_info)
             elif p_type == 'Circle' and hasattr(p, 'diameter') and hasattr(p, 'position'):
-                r, cx, cy = p.diameter / 2.0, p.position[0], p.position[1]
-                if cam.units == 'inch': r *= 25.4; cx *= 25.4; cy *= 25.4
+                r = (p.diameter / 2.0) * scale_val
+                cx, cy = p.position[0] * scale_val, p.position[1] * scale_val
                 circles.append((cx, cy, r))
-                
-        if not lines or not x_coords or not y_coords:
+
+        if not raw_lines:
             return
 
-        raw_min_x, raw_max_x = min(x_coords), max(x_coords)
-        raw_min_y, raw_max_y = min(y_coords), max(y_coords)
+        # シート外側のVカット指示線・"V" / "V-CUT" 注記テキスト線分を除外
+        lines = _filter_external_vcut_annotations(raw_lines)
+        if not lines:
+            return
+
+        all_bounds = [ln.bounds for ln in lines]
+        raw_min_x = min(b[0] for b in all_bounds)
+        raw_min_y = min(b[1] for b in all_bounds)
+        raw_max_x = max(b[2] for b in all_bounds)
+        raw_max_y = max(b[3] for b in all_bounds)
+
         board.width = raw_max_x - raw_min_x
         board.height = raw_max_y - raw_min_y
 
@@ -613,12 +747,15 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
         board.min_y = raw_min_y + board.offset_y
         board.max_y = raw_max_y + board.offset_y
 
-        # 1. 垂直線・水平線を「座標」と「長さ」のペアで収集
+        # 1. 垂直線・水平線を「座標」と「長さ」のペアで収集（直線セグメント対象）
         vert_segs = []   # [(x, length), ...]
         horiz_segs = []  # [(y, length), ...]
         for line in board.outline_lines:
-            x1, y1 = line.coords[0]
-            x2, y2 = line.coords[1]
+            coords = list(line.coords)
+            if len(coords) != 2:
+                continue
+            x1, y1 = coords[0]
+            x2, y2 = coords[1]
             length = math.hypot(x2 - x1, y2 - y1)
             if length > 0.5:
                 if abs(x1 - x2) < 0.05:
@@ -630,7 +767,7 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
         def _cluster_lines(segs, min_bound, max_bound, margin=5.0, tol=0.1):
             inner = [(pos, ln) for pos, ln in segs if (min_bound + margin) < pos < (max_bound - margin)]
             inner.sort(key=lambda item: item[0])
-            clusters = []  # [{'pos': float, 'total_len': float, 'items': [(pos, ln)]}]
+            clusters = []
             for pos, ln in inner:
                 if clusters and abs(pos - clusters[-1]['pos']) <= tol:
                     c = clusters[-1]
@@ -685,13 +822,12 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
                     if not any(abs(iy - hy) <= 0.1 for hy in h_cuts_found):
                         h_cuts_found.append(round(iy, 4))
 
-        # 仮確定（寸法線優先 ＋ 不足分は合計長さ上位で仮補完）
         board.v_cuts = _finalize_cuts(v_cuts_found, v_clusters, expected_vcut_v)
         board.h_cuts = _finalize_cuts(h_cuts_found, h_clusters, expected_vcut_h)
 
         # 4. 子基板・捨て基板・スリットのポリゴン抽出
         expected_total_children = board.panels_x * board.panels_y
-        
+
         def find_candidates(poly_list):
             for tolerance in [0.01, 0.05]:
                 clusters = []
@@ -701,13 +837,14 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
                         if abs(c['mean'] - poly.area) / c['mean'] < tolerance:
                             c['polys'].append(poly)
                             c['mean'] = sum(p.area for p in c['polys']) / len(c['polys'])
-                            matched = True; break
-                    if not matched: clusters.append({'mean': poly.area, 'polys': [poly]})
-                
+                            matched = True
+                            break
+                    if not matched:
+                        clusters.append({'mean': poly.area, 'polys': [poly]})
+
                 candidates = [c for c in clusters if len(c['polys']) == expected_total_children]
                 if candidates:
                     return candidates
-                    
             return []
 
         merged_lines_no_cuts = unary_union(board.outline_lines)
@@ -727,7 +864,7 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
 
         if not candidates:
             healed_area = merged_lines_final.buffer(0.05, join_style=2).buffer(-0.05, join_style=2)
-            
+
             diff_area = healed_area.difference(merged_lines_final.buffer(0.01))
             if not diff_area.is_empty:
                 if diff_area.geom_type == 'Polygon':
@@ -742,16 +879,17 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
         if candidates:
             child_cluster = max(candidates, key=lambda c: c['mean'])
             board.child_polys = child_cluster['polys']
-            
+
             waste_polys_raw, slit_polys_raw = [], []
             for p in valid_polys:
-                if p in board.child_polys: continue
+                if p in board.child_polys:
+                    continue
                 px1, py1, px2, py2 = p.bounds
                 if px1 <= board.min_x + 0.5 or px2 >= board.max_x - 0.5 or py1 <= board.min_y + 0.5 or py2 >= board.max_y - 0.5:
                     waste_polys_raw.append(p)
                 else:
                     slit_polys_raw.append(p)
-                    
+
             if slit_polys_raw:
                 merged_slit = unary_union(slit_polys_raw)
                 board.slit_polys = [merged_slit] if merged_slit.geom_type == 'Polygon' else list(merged_slit.geoms)
@@ -769,10 +907,9 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
             board.child_rel_centroids = rel_centroids
 
             # 5. 子基板・捨て基板が抽出できた場合、共有エッジからVカットを再確定
-            #    (寸法線がない、または本数が不足している場合の補完・上書き)
             if len(v_cuts_found) < expected_vcut_v or len(h_cuts_found) < expected_vcut_h:
-                shared_v_segs = []  # [(x, length), ...]
-                shared_h_segs = []  # [(y, length), ...]
+                shared_v_segs = []
+                shared_h_segs = []
 
                 def _collect_shared_edges(geom):
                     if geom.is_empty:
@@ -792,13 +929,11 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
                         for g in geom.geoms:
                             _collect_shared_edges(g)
 
-                # 子基板同士の直接の境目（スリットを挟むペアは交差しないため自動除外）
                 for i in range(len(board.child_polys)):
                     for j in range(i + 1, len(board.child_polys)):
                         inter = board.child_polys[i].boundary.intersection(board.child_polys[j].boundary)
                         _collect_shared_edges(inter)
 
-                # 子基板と捨て基板の直接の境目
                 for cp in board.child_polys:
                     for wp in board.waste_polys:
                         inter = cp.boundary.intersection(wp.boundary)
