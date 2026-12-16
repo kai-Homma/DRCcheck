@@ -16,7 +16,12 @@ from shapely.geometry import Polygon, Point, MultiPolygon
 from shapely.affinity import translate
 
 from data_parser import parse_gerber_to_polygons
-from history_manager import UNIFIED_MAP_HEIGHT, UNIFIED_PANE_RATIO
+from history_manager import (
+    UNIFIED_MAP_HEIGHT,
+    UNIFIED_PANE_RATIO,
+    group_jobs_by_board,
+    format_job_rev_label,
+)
 
 
 _COMMON_LEGEND_LAYOUT = dict(
@@ -428,41 +433,63 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
     st.subheader("ガーバー オーバーレイ差分比較")
 
     meta = current_structured.get("job_meta", {})
-    cur_board_code = meta.get("board_code", "")
-    parent_jid = meta.get("parent_job_id", "")
+    cur_board_code = str(meta.get("board_code") or "").strip()
+    cur_created_at = str(meta.get("created_at") or "")
+    parent_jid = str(meta.get("parent_job_id") or "").strip()
 
-    rev_jobs = hm.get_revision_history(cur_board_code) if cur_board_code else []
-    candidate_jobs = [j for j in rev_jobs if j["job_id"] != current_job_id]
-    if not candidate_jobs:
-        all_jobs = hm.list_jobs(limit=100)
-        candidate_jobs = [j for j in all_jobs if j["job_id"] != current_job_id]
+    all_jobs = hm.list_jobs(limit=1000)
+    board_codes, grouped = group_jobs_by_board(all_jobs, exclude_job_id=current_job_id)
 
-    if not candidate_jobs:
+    if not board_codes:
         st.info("比較対象となる他の検査履歴がありません。修正版を再検査して保存すると差分比較できます。")
         return
 
-    cand_ids = [j["job_id"] for j in candidate_jobs]
-    if parent_jid and parent_jid in cand_ids:
-        default_before_idx = cand_ids.index(parent_jid)
-    else:
-        default_before_idx = len(cand_ids) - 1
+    if cur_board_code in board_codes:
+        board_codes.remove(cur_board_code)
+        board_codes.insert(0, cur_board_code)
 
-    cand_label_map = {
-        j["job_id"]: (
-            f"{j['board_code']} ({j['revision']}) - "
-            f"{j['created_at'][:16].replace('T', ' ')} [{j['operator'] or '-'}]"
-        )
-        for j in candidate_jobs
-    }
+    job_by_id = {j["job_id"]: j for jlist in grouped.values() for j in jlist}
 
-    c_sel1, c_sel2, c_sel3, c_sel4 = st.columns([2.2, 1.5, 0.9, 1.2])
+    # デフォルト選択：parent_job_id（改訂元/流用元）→ 自機種の過去最新Rev → 先頭機種最新
+    default_board = board_codes[0]
+    default_job_id = grouped[default_board][0]["job_id"]
+    if parent_jid and parent_jid in job_by_id:
+        p_job = job_by_id[parent_jid]
+        default_board = str(p_job.get("board_code") or "").strip() or "UNKNOWN"
+        default_job_id = parent_jid
+    elif cur_board_code in grouped:
+        same_jobs = grouped[cur_board_code]
+        older = [j for j in same_jobs if not cur_created_at or str(j.get("created_at") or "") <= cur_created_at]
+        target = older[0] if older else same_jobs[0]
+        default_board = cur_board_code
+        default_job_id = target["job_id"]
+
+    c_sel1, c_sel2, c_sel3, c_sel4, c_sel5 = st.columns([1.6, 1.5, 1.2, 0.85, 1.15])
     with c_sel1:
+        before_board = st.selectbox(
+            "比較元 機種（Before：赤色）",
+            options=board_codes,
+            index=board_codes.index(default_board) if default_board in board_codes else 0,
+            format_func=lambda c: (
+                f"{c} (自機種 / 全{len(grouped[c])}版)"
+                if c == cur_board_code
+                else f"{c} (全{len(grouped[c])}版)"
+            ),
+            key=f"diff_before_board_{current_job_id}",
+        )
+
+    ver_jobs = grouped[before_board]
+    ver_ids = [j["job_id"] for j in ver_jobs]
+    ver_map = {j["job_id"]: j for j in ver_jobs}
+    def_ver_idx = ver_ids.index(default_job_id) if (before_board == default_board and default_job_id in ver_ids) else 0
+
+    with c_sel2:
         before_job_id = st.selectbox(
-            "比較元（Before：赤色）",
-            options=cand_ids,
-            index=default_before_idx,
-            format_func=lambda jid: cand_label_map.get(jid, jid),
-            key=f"diff_before_sel_{current_job_id}",
+            "比較元 バージョン",
+            options=ver_ids,
+            index=def_ver_idx,
+            format_func=lambda jid: format_job_rev_label(ver_map[jid]),
+            key=f"diff_before_ver_{current_job_id}_{before_board}",
         )
 
     if "_diff_zip_cache" not in st.session_state:
@@ -499,7 +526,7 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
     opt_labels = {o[0]: o[1] for o in layer_options}
     default_layer_idx = opt_keys.index("top_pattern") if "top_pattern" in opt_keys else 0
 
-    with c_sel2:
+    with c_sel3:
         selected_layer = st.selectbox(
             "比較する層",
             options=opt_keys,
@@ -507,13 +534,13 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
             format_func=lambda k: opt_labels[k],
             key=f"diff_layer_sel_{current_job_id}",
         )
-    with c_sel3:
+    with c_sel4:
         st.write("")
         show_outline = st.checkbox("外形線を表示", value=True, key=f"diff_show_ol_{current_job_id}")
 
     status_box = st.empty()
 
-    with c_sel4:
+    with c_sel5:
         st.write("")
         if st.button(
             "全層を一括事前読込",
@@ -527,9 +554,13 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
             status_box.empty()
             st.toast("全層のディスクキャッシュを作成しました。再起動後も即座に切り替わります。")
 
+    before_job_info = ver_map.get(before_job_id, {})
+    before_rev = before_job_info.get("revision", "Before")
+    after_rev = meta.get("revision", "After")
+
     st.caption(
-        f"🔴 **Before**: `{cand_label_map.get(before_job_id, before_job_id)}` ｜ "
-        f"🔵 **After (現在表示中)**: `{cur_board_code} ({meta.get('revision', '')})` ｜ "
+        f"🔴 **Before**: `{before_board} ({before_rev})` ｜ "
+        f"🔵 **After (現在表示中)**: `{cur_board_code} ({after_rev})` ｜ "
         "重なった箇所は色が混ざり、追加・削除・移動した箇所が赤またはシアンで浮き上がります。"
     )
 
@@ -550,11 +581,8 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
         )
         _add_xy_trace(fig, ox_arr, oy_arr, "rgba(255, 255, 255, 0.02)", "rgba(255, 255, 255, 0.45)", "Outline (After)")
 
-    before_rev = next((j["revision"] for j in candidate_jobs if j["job_id"] == before_job_id), "Before")
-    after_rev = meta.get("revision", "After")
-
-    _add_xy_trace(fig, bx, by, "rgba(255, 50, 50, 0.45)", "rgba(255, 90, 90, 0.90)", f"Before ({before_rev})")
-    _add_xy_trace(fig, ax, ay, "rgba(0, 220, 255, 0.45)", "rgba(80, 240, 255, 0.90)", f"After ({after_rev})")
+    _add_xy_trace(fig, bx, by, "rgba(255, 50, 50, 0.45)", "rgba(255, 90, 90, 0.90)", f"Before ({before_board} {before_rev})")
+    _add_xy_trace(fig, ax, ay, "rgba(0, 220, 255, 0.45)", "rgba(80, 240, 255, 0.90)", f"After ({cur_board_code} {after_rev})")
 
     fig.update_layout(
         xaxis_title="X (mm)",

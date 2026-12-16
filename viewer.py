@@ -11,6 +11,7 @@ from history_manager import (
     UNIFIED_MAP_HEIGHT,
     UNIFIED_PANE_RATIO,
     UI_COLORS,
+    JUDGMENT_LABELS,
 )
 
 try:
@@ -71,71 +72,178 @@ def _get_or_build_gerber_silk_texts(board):
 
 def _extract_rule_error_entries(rule: dict, side: str = None):
     """
-    ルール辞書から右ペイン表示用のエラーテキストリストを抽出する。
-    side が指定された場合は該当面（【Top面】/【Bottom面】）のエラーを抽出する。
+    ルール辞書から (元インデックス, エラー文言) のリストを抽出する。
+    元インデックスを保持することで、DB保存時の error_index と完全に一致させる。
     """
     all_errs = rule.get("errors") or []
     if side:
         side_prefix = f"【{side}面】"
         other_prefix = "【Bottom面】" if side == "Top" else "【Top面】"
-        return [e for e in all_errs if side_prefix in e or other_prefix not in e]
-    return list(all_errs)
+        return [(idx, e) for idx, e in enumerate(all_errs) if side_prefix in e or other_prefix not in e]
+    return list(enumerate(all_errs))
 
 
-def _render_rule_navigator_panel(results_list, pane_key: str, side: str = None):
+def _render_rule_navigator_panel(results_list, pane_key: str, cat_key: str = "", side: str = None):
     """
-    右ペインにルール判定結果とエラー一覧を描画する（軽量・高速表示）。
+    右ペインにルール判定・レビュー入力（NGのみ表示 / 未確認のみ表示 / st.form一括反映）を描画する。
     """
+    if "draft_reviews" not in st.session_state:
+        st.session_state["draft_reviews"] = {}
+    draft_reviews = st.session_state["draft_reviews"]
+    run_id = st.session_state.get("insp_run_id", "cur")
+    rev_ver = st.session_state.get("_insp_review_ver", 0)
+
     has_any_fail = any(str(r.get("status", "")).upper() == "FAIL" for r in (results_list or []))
 
-    hdr_c1, hdr_c2 = st.columns([1.5, 1.0])
-    with hdr_c1:
-        st.markdown("**ルール判定・エラー一覧**")
-    with hdr_c2:
+    total_err_cnt = 0
+    unreviewed_cnt = 0
+    for r in (results_list or []):
+        if str(r.get("status", "")).upper() != "FAIL":
+            continue
+        r_name = r.get("name", "")
+        for orig_idx, _ in _extract_rule_error_entries(r, side=side):
+            total_err_cnt += 1
+            cur_info = draft_reviews.get((cat_key, r_name, orig_idx), {})
+            if cur_info.get("judgment", "UNREVIEWED") == "UNREVIEWED":
+                unreviewed_cnt += 1
+
+    hdr_sub = f"（未確認: {unreviewed_cnt} / 全{total_err_cnt}件）" if total_err_cnt > 0 else ""
+    st.markdown(
+        f"**ルール判定・レビュー** <span style='font-size:0.8rem; color:#64748B;'>{hdr_sub}</span>",
+        unsafe_allow_html=True,
+    )
+
+    f_c1, f_c2 = st.columns(2)
+    with f_c1:
         only_fail = st.checkbox(
             "NGのみ表示",
             value=has_any_fail,
-            key=f"chk_only_fail_{pane_key}",
+            key=f"chk_only_fail_{run_id}_{pane_key}",
+        )
+    with f_c2:
+        only_unreviewed = st.checkbox(
+            "未確認のみ表示",
+            value=False,
+            key=f"chk_only_unrev_{run_id}_{pane_key}",
         )
 
-    with st.container(height=UNIFIED_MAP_HEIGHT - 15, border=True):
-        shown_count = 0
-        for r in (results_list or []):
-            status = str(r.get("status", "FAIL")).upper()
-            if only_fail and status != "FAIL":
-                continue
-            shown_count += 1
+    opts = list(JUDGMENT_LABELS.keys())
+    form_key = f"form_insp_rev_{run_id}_{pane_key}_{rev_ver}"
 
-            r_name = r.get("name", "")
-            summary = r.get("summary", "")
-            entries = _extract_rule_error_entries(r, side=side)
+    with st.form(key=form_key, border=False):
+        editable_items = []
+        with st.container(height=UNIFIED_MAP_HEIGHT - 95, border=True):
+            shown_count = 0
+            for r_idx, r in enumerate(results_list or []):
+                status = str(r.get("status", "FAIL")).upper()
+                if (only_fail or only_unreviewed) and status != "FAIL":
+                    continue
 
-            if status == "PASS":
-                badge_html = '<span class="drc-badge drc-badge-pass">PASS</span>'
-            elif status == "SKIP":
-                badge_html = '<span class="drc-badge drc-badge-skip">SKIP</span>'
-            else:
-                badge_html = f'<span class="drc-badge drc-badge-fail">FAIL ({len(entries)}件)</span>'
+                r_name = r.get("name", "")
+                summary = r.get("summary", "")
+                entries = _extract_rule_error_entries(r, side=side)
 
-            st.markdown(f"{badge_html} **{r_name}**", unsafe_allow_html=True)
-            if summary:
-                st.caption(summary)
+                if only_unreviewed:
+                    visible_entries = [
+                        (orig_idx, msg) for orig_idx, msg in entries
+                        if draft_reviews.get((cat_key, r_name, orig_idx), {}).get("judgment", "UNREVIEWED") == "UNREVIEWED"
+                    ]
+                    if not visible_entries:
+                        continue
+                else:
+                    visible_entries = entries
 
-            if status == "FAIL" and entries:
-                for msg in entries:
-                    clean_msg = msg.replace("【Top面】", "").replace("【Bottom面】", "").strip()
-                    st.markdown(
-                        f"<div style='font-size:0.83rem; color:#B91C1C; line-height:1.38; margin-bottom:2px;'>• {clean_msg}</div>",
-                        unsafe_allow_html=True,
-                    )
+                shown_count += 1
 
-            st.markdown("<hr style='margin:0.45rem 0;'>", unsafe_allow_html=True)
+                if status == "PASS":
+                    badge_html = '<span class="drc-badge drc-badge-pass">PASS</span>'
+                elif status == "SKIP":
+                    badge_html = '<span class="drc-badge drc-badge-skip">SKIP</span>'
+                else:
+                    badge_html = f'<span class="drc-badge drc-badge-fail">FAIL ({len(visible_entries)}件)</span>'
 
-        if shown_count == 0:
-            if only_fail:
-                st.success("🟢 このカテゴリにNG項目はありません。")
-            else:
-                st.info("表示可能なルール結果がありません。")
+                st.markdown(f"{badge_html} **{r_name}**", unsafe_allow_html=True)
+                if summary:
+                    st.caption(summary)
+
+                if status == "FAIL" and visible_entries:
+                    for orig_idx, msg in visible_entries:
+                        clean_msg = msg.replace("【Top面】", "").replace("【Bottom面】", "").strip()
+                        draft_key = (cat_key, r_name, orig_idx)
+                        cur_fb = draft_reviews.get(draft_key, {})
+                        cur_j = cur_fb.get("judgment", "UNREVIEWED")
+                        if cur_j not in opts:
+                            cur_j = "UNREVIEWED"
+                        cur_c = str(cur_fb.get("comment") or "")
+                        inh_from = str(cur_fb.get("inherited_from") or "")
+                        reappeared = bool(cur_fb.get("reappeared_after_fix", False))
+
+                        tag_html = ""
+                        if reappeared and inh_from:
+                            tag_html = f" <span style='font-size:0.74rem; color:#D97706; font-weight:600;'>⚠️ {inh_from}で修正済だが再検出</span>"
+                        elif inh_from:
+                            tag_html = f" <span style='font-size:0.74rem; color:#0284C7; font-weight:600;'>🔄 {inh_from}から引継</span>"
+
+                        st.markdown(
+                            f"<div style='font-size:0.83rem; color:#B91C1C; line-height:1.38; margin-top:4px;'>"
+                            f"<b>[{orig_idx+1}]</b> {clean_msg}{tag_html}</div>",
+                            unsafe_allow_html=True,
+                        )
+                        rc1, rc2 = st.columns([1.15, 1.35])
+                        with rc1:
+                            sel_j = st.selectbox(
+                                "判定",
+                                options=opts,
+                                index=opts.index(cur_j),
+                                format_func=lambda k: JUDGMENT_LABELS[k],
+                                key=f"insp_j_{run_id}_{pane_key}_{r_idx}_{orig_idx}_{rev_ver}",
+                                label_visibility="collapsed",
+                            )
+                        with rc2:
+                            sel_c = st.text_input(
+                                "コメント",
+                                value=cur_c,
+                                placeholder="対策・判定メモ",
+                                key=f"insp_c_{run_id}_{pane_key}_{r_idx}_{orig_idx}_{rev_ver}",
+                                label_visibility="collapsed",
+                            )
+                        editable_items.append((draft_key, cur_fb, sel_j, sel_c))
+
+                st.markdown("<hr style='margin:0.45rem 0;'>", unsafe_allow_html=True)
+
+            if shown_count == 0:
+                if only_unreviewed and total_err_cnt > 0:
+                    st.success("✅ 未確認のNG項目はありません（すべて確認済みです）。")
+                elif only_fail or only_unreviewed:
+                    st.success("🟢 このカテゴリにNG項目はありません。")
+                else:
+                    st.info("表示可能なルール結果がありません。")
+
+        submitted = st.form_submit_button(
+            "このタブのレビュー判定を反映",
+            type="primary",
+            use_container_width=True,
+            disabled=(len(editable_items) == 0),
+        )
+
+    if submitted and editable_items:
+        rev_user = st.session_state.get("last_operator_name", "")
+        for draft_key, prev_fb, new_j, new_c in editable_items:
+            changed = (
+                new_j != prev_fb.get("judgment", "UNREVIEWED")
+                or new_c.strip() != str(prev_fb.get("comment") or "").strip()
+            )
+            if changed:
+                draft_reviews[draft_key] = {
+                    "judgment": new_j,
+                    "comment": new_c.strip(),
+                    "reviewer": rev_user,
+                    "inherited_from": "",
+                    "reappeared_after_fix": False,
+                }
+        st.session_state["_insp_review_ver"] = rev_ver + 1
+        st.toast("レビュー判定を反映しました（「結果確認・保存」タブでDBへ保存されます）")
+        st.rerun()
 
 
 def display_extracted_data(board_data):
@@ -332,7 +440,7 @@ def display_outline_results(results_list, board):
         )
 
     with col_panel:
-        _render_rule_navigator_panel(results_list, pane_key=pane_key)
+        _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="outline")
 
 
 def display_placement_results(results_list, board):
@@ -423,7 +531,7 @@ def display_placement_results(results_list, board):
         )
 
     with col_panel:
-        _render_rule_navigator_panel(results_list, pane_key=pane_key)
+        _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="placement")
 
 
 def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list, pane_key: str):
@@ -583,7 +691,7 @@ def display_silk_results(results_list, board):
             else:
                 st.info("Top面のシルクデータがありません。")
         with col_panel:
-            _render_rule_navigator_panel(results_list, pane_key=pane_key, side="Top")
+            _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="silk", side="Top")
 
     with tab_bot:
         pane_key = "silk_bot"
@@ -594,7 +702,7 @@ def display_silk_results(results_list, board):
             else:
                 st.info("Bottom面のシルクデータがありません。")
         with col_panel:
-            _render_rule_navigator_panel(results_list, pane_key=pane_key, side="Bottom")
+            _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="silk", side="Bottom")
 
 
 def display_mask_results(results_list, board):
@@ -740,7 +848,7 @@ def display_mask_results(results_list, board):
         with col_map:
             _plot_mask_layer("Top", pane_key)
         with col_panel:
-            _render_rule_navigator_panel(results_list, pane_key=pane_key, side="Top")
+            _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="mask", side="Top")
 
     with tab_bot:
         pane_key = "mask_bot"
@@ -748,7 +856,7 @@ def display_mask_results(results_list, board):
         with col_map:
             _plot_mask_layer("Bottom", pane_key)
         with col_panel:
-            _render_rule_navigator_panel(results_list, pane_key=pane_key, side="Bottom")
+            _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="mask", side="Bottom")
 
 
 def display_pattern_results(results_list, board):
@@ -833,4 +941,4 @@ def display_pattern_results(results_list, board):
                 )
 
             with col_panel:
-                _render_rule_navigator_panel(results_list, pane_key=pane_key, side=side)
+                _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="pattern", side=side)

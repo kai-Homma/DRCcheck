@@ -20,6 +20,7 @@ from shapely.geometry import Polygon, LineString, MultiLineString, Point, box
 from shapely.affinity import scale, rotate, translate
 from shapely.ops import unary_union, polygonize
 from history_manager import UNIFIED_MAP_HEIGHT
+from history_manager import group_jobs_by_board, format_job_rev_label
 
 from data_parser import build_board_data, parse_gerber_to_polygons
 
@@ -2334,53 +2335,99 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
     )
 
     meta = (current_structured or {}).get("job_meta", {})
-    cur_board_code = meta.get("board_code", "")
-    parent_jid = meta.get("parent_job_id", "")
+    cur_board_code = str(meta.get("board_code") or "").strip()
+    cur_revision = str(meta.get("revision") or "").strip()
+    cur_created_at = str(meta.get("created_at") or "")
+    parent_jid = str(meta.get("parent_job_id") or "").strip()
 
-    rev_jobs = hm.get_revision_history(cur_board_code) if cur_board_code else []
-    candidate_jobs = [j for j in rev_jobs if j["job_id"] != current_job_id]
-    if not candidate_jobs:
-        all_jobs = hm.list_jobs(limit=100)
-        candidate_jobs = [j for j in all_jobs if j["job_id"] != current_job_id]
+    all_jobs = hm.list_jobs(limit=1000)
+    board_codes, grouped = group_jobs_by_board(all_jobs, exclude_job_id=current_job_id)
+    if cur_board_code in board_codes:
+        board_codes.remove(cur_board_code)
+        board_codes.insert(0, cur_board_code)
 
-    diff_options = ["NONE"] + [j["job_id"] for j in candidate_jobs]
-    diff_label_map = {"NONE": "差分強調なし（すべて黒色）"}
-    for j in candidate_jobs:
-        diff_label_map[j["job_id"]] = (
-            f"{j['board_code']} ({j['revision']}) - "
-            f"{j['created_at'][:16].replace('T', ' ')} [{j['operator'] or '-'}]"
-        )
+    # デフォルト選択：同一プロジェクトでRev違い（過去版）がある場合のみ自動選択、それ以外は「差分強調なし」
+    default_board = "NONE"
+    default_job_id = None
+    same_proj_jobs = grouped.get(cur_board_code, [])
+    same_proj_diff_rev = [
+        j for j in same_proj_jobs
+        if str(j.get("revision") or "").strip() != cur_revision
+    ]
+    same_proj_diff_ids = {j["job_id"] for j in same_proj_diff_rev}
 
-    default_diff_idx = 0
-    if parent_jid and parent_jid in diff_options:
-        default_diff_idx = diff_options.index(parent_jid)
-    elif len(diff_options) > 1:
-        default_diff_idx = len(diff_options) - 1
+    if parent_jid and parent_jid in same_proj_diff_ids:
+        default_board = cur_board_code
+        default_job_id = parent_jid
+    elif same_proj_diff_rev:
+        older_diff_revs = [
+            j for j in same_proj_diff_rev
+            if not cur_created_at or str(j.get("created_at") or "") <= cur_created_at
+        ]
+        if older_diff_revs:
+            latest_prev = max(older_diff_revs, key=lambda j: str(j.get("created_at") or ""))
+            default_board = cur_board_code
+            default_job_id = latest_prev["job_id"]
 
-    opt_c1, opt_c2, opt_c3, opt_c4 = st.columns([2.2, 1.3, 1.4, 1.2])
+    board_opts = ["NONE"] + board_codes
+    opt_c1, opt_c2, opt_c3, opt_c4, opt_c5 = st.columns([1.8, 1.6, 1.15, 1.15, 1.2])
     with opt_c1:
-        selected_before_jid = st.selectbox(
-            "前回比較元（更新箇所を青色で出力）",
-            options=diff_options,
-            index=default_diff_idx,
-            format_func=lambda k: diff_label_map.get(k, k),
-            key=f"assy_before_sel_{current_job_id}",
+        sel_diff_board = st.selectbox(
+            "前回比較元 機種（更新箇所を青色で出力）",
+            options=board_opts,
+            index=board_opts.index(default_board) if default_board in board_opts else 0,
+            format_func=lambda c: (
+                "差分強調なし（すべて黒色）"
+                if c == "NONE"
+                else (
+                    f"{c} (自機種 / 全{len(grouped[c])}版)"
+                    if c == cur_board_code
+                    else f"{c} (全{len(grouped[c])}版)"
+                )
+            ),
+            key=f"assy_diff_board_{current_job_id}",
         )
     with opt_c2:
+        if sel_diff_board == "NONE" or sel_diff_board not in grouped:
+            st.selectbox(
+                "比較元 バージョン",
+                options=["-"],
+                index=0,
+                disabled=True,
+                key=f"assy_diff_ver_none_{current_job_id}",
+            )
+            sel_diff_jid = "NONE"
+        else:
+            ver_jobs = grouped[sel_diff_board]
+            ver_ids = [j["job_id"] for j in ver_jobs]
+            ver_map = {j["job_id"]: j for j in ver_jobs}
+            def_v_idx = (
+                ver_ids.index(default_job_id)
+                if (sel_diff_board == default_board and default_job_id in ver_ids)
+                else 0
+            )
+            sel_diff_jid = st.selectbox(
+                "比較元 バージョン",
+                options=ver_ids,
+                index=def_v_idx,
+                format_func=lambda jid: format_job_rev_label(ver_map[jid]),
+                key=f"assy_diff_ver_{current_job_id}_{sel_diff_board}",
+            )
+    with opt_c3:
         st.write("")
         mirror_bottom = st.checkbox(
             "裏面を裏面視（左右反転）",
             value=True,
-            key=f"assy_mirror_bot_{current_job_id}",
+            key=f"assy_mirror_{current_job_id}",
         )
-    with opt_c3:
+    with opt_c4:
         st.write("")
         include_refdes = st.checkbox(
             "ASC部品番号テキスト追加",
             value=False,
-            key=f"assy_inc_ref_{current_job_id}",
+            key=f"assy_refdes_{current_job_id}",
         )
-    with opt_c4:
+    with opt_c5:
         st.write("")
         gen_clicked = st.button(
             "実装図（DXF）を生成する",
@@ -2446,7 +2493,7 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
     dl1, dl2, dl3 = st.columns(3)
     with dl1:
         st.download_button(
-            "📥 Top面 実装図 (.dxf)",
+            "Top面 実装図 (.dxf)",
             data=bundle["dxf_top_bytes"],
             file_name=f"{b_code}_{rev_str}_Assembly_Top.dxf",
             mime="application/dxf",
@@ -2456,7 +2503,7 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
         )
     with dl2:
         st.download_button(
-            f"📥 Bottom面 実装図 [{'裏面視' if mirror_bottom else '透過図'}] (.dxf)",
+            f"Bottom面 実装図 [{'裏面視' if mirror_bottom else '透過図'}] (.dxf)",
             data=bundle["dxf_bot_bytes"],
             file_name=f"{b_code}_{rev_str}_Assembly_{bot_suffix}.dxf",
             mime="application/dxf",
@@ -2466,7 +2513,7 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
         )
     with dl3:
         st.download_button(
-            "📥 表裏横並び 統合実装図 (.dxf)",
+            "表裏横並び 統合実装図 (.dxf)",
             data=bundle["dxf_both_bytes"],
             file_name=f"{b_code}_{rev_str}_Assembly_Top_Bottom.dxf",
             mime="application/dxf",

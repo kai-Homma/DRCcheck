@@ -1,4 +1,5 @@
 import re
+import uuid
 from pathlib import Path
 import streamlit as st
 import pandas as pd
@@ -27,9 +28,10 @@ from history_manager import (
     snapshot_uploaded_files,
     infer_board_code_from_files,
     format_category_tab_label,
-    render_unified_kpi_bar,
+    increment_revision,
+    group_jobs_by_board,
+    format_job_rev_label,
 )
-
 st.set_page_config(layout="wide", page_title="DRCチェッカー - 検査", initial_sidebar_state="collapsed")
 
 # 共有URL (?job_id=xxx) がトップページに直接アクセスされた場合は履歴ページへ自動転送
@@ -58,46 +60,130 @@ def _match_layer_token(stem: str, tokens: list[str]) -> bool:
 
 
 # =========================================================
-# 再検査（バージョン更新）コンテキストの取得
+# ベース機種選択（新規 / 過去機種から改訂版・流用）＆ 検査データ・条件設定
 # =========================================================
-recheck_ctx = st.session_state.get("recheck_context")
-default_params = (recheck_ctx or {}).get("params", {})
+if st.session_state.pop("_reset_base_selector", False):
+    st.session_state["insp_base_board"] = "NONE"
+    st.session_state.pop("insp_base_rev_jid", None)
+    st.session_state["insp_base_mode"] = "revision"
+    st.session_state.pop("_synced_base_jid", None)
 
-def_offset_x = float(default_params.get("offset_x", -100.0))
-def_offset_y = float(default_params.get("offset_y", -100.0))
-def_panels_x = int(default_params.get("panels_x", 1))
-def_panels_y = int(default_params.get("panels_y", 1))
-def_vcut_v = int(default_params.get("vcut_v", 0))
-def_vcut_h = int(default_params.get("vcut_h", 0))
-def_factory = default_params.get("factory", "秋田")
-factory_idx = 1 if def_factory == "東莞" else 0
+all_hist_jobs = hm.list_jobs(limit=1000)
+avail_board_codes, grouped_boards = group_jobs_by_board(all_hist_jobs)
 
-inherit_prev_files = False
-if recheck_ctx:
-    with st.container(border=True):
-        rc1, rc2 = st.columns([4.8, 1.2])
-        with rc1:
-            st.markdown(
-                f"**バージョン更新（再検査）モード**: `{recheck_ctx['board_code']}` "
-                f"（前回 `{recheck_ctx['prev_revision']}` -> 今回 **`{recheck_ctx['next_revision']}`** ｜ 親ID: `{recheck_ctx['parent_job_id']}`）"
-            )
-            inherit_prev_files = st.checkbox(
-                "未アップロードの層は前回バージョンのファイルを自動で引き継ぐ（一部ガーバーのみ修正した場合に便利）",
-                value=True,
-                key="chk_inherit_prev_files",
-            )
-        with rc2:
-            if st.button("✖ 再検査を解除", use_container_width=True):
-                st.session_state.pop("recheck_context", None)
-                st.session_state.pop("inspection_cache", None)
-                st.rerun()
+# 履歴ページ「修正版を再検査」から遷移してきた場合はセレクタへ初期同期
+incoming_ctx = st.session_state.get("recheck_context")
+if incoming_ctx and incoming_ctx.get("parent_job_id"):
+    inc_jid = incoming_ctx["parent_job_id"]
+    inc_code = str(incoming_ctx.get("board_code") or "").strip()
+    if st.session_state.get("_synced_base_jid") != inc_jid and inc_code in grouped_boards:
+        st.session_state["insp_base_board"] = inc_code
+        st.session_state["insp_base_rev_jid"] = inc_jid
+        st.session_state["insp_base_mode"] = incoming_ctx.get("mode", "revision")
+        st.session_state["_synced_base_jid"] = inc_jid
 
-# =========================================================
-# メイン上部：検査データ・条件設定パネル（検査完了後は自動で折りたたみ）
-# =========================================================
 is_running_or_cached = bool(st.session_state.get("trigger_new_run")) or ("inspection_cache" in st.session_state)
 
 with st.expander("検査データ・条件設定", expanded=(not is_running_or_cached)):
+    board_opts = ["NONE"] + avail_board_codes
+    if st.session_state.get("insp_base_board") not in board_opts:
+        st.session_state["insp_base_board"] = "NONE"
+
+    b_c1, b_c2, b_c3 = st.columns([2.2, 2.0, 1.8])
+    with b_c1:
+        sel_base_board = st.selectbox(
+            "過去機種をベースにする（改訂版・流用）",
+            options=board_opts,
+            format_func=lambda c: (
+                "新規検査（ベース機種なし）"
+                if c == "NONE"
+                else f"{c} （全{len(grouped_boards[c])}版 / 最新: {grouped_boards[c][0].get('revision', '')}）"
+            ),
+            key="insp_base_board",
+        )
+
+    sel_base_jid = None
+    sel_base_mode = "revision"
+
+    if sel_base_board != "NONE" and sel_base_board in grouped_boards:
+        ver_jobs = grouped_boards[sel_base_board]
+        ver_jids = [j["job_id"] for j in ver_jobs]
+        ver_map = {j["job_id"]: j for j in ver_jobs}
+
+        if st.session_state.get("insp_base_rev_jid") not in ver_jids:
+            st.session_state["insp_base_rev_jid"] = ver_jids[0]
+
+        with b_c2:
+            sel_base_jid = st.selectbox(
+                "ベースにするバージョン",
+                options=ver_jids,
+                format_func=lambda jid: format_job_rev_label(ver_map[jid]),
+                key="insp_base_rev_jid",
+            )
+        with b_c3:
+            sel_base_mode = st.radio(
+                "作成区分",
+                options=["revision", "reuse"],
+                format_func=lambda m: "改訂版（同型番・次Rev）" if m == "revision" else "流用（別型番・Rev.1）",
+                horizontal=True,
+                key="insp_base_mode",
+            )
+
+        cur_ctx = st.session_state.get("recheck_context")
+        if not cur_ctx or cur_ctx.get("parent_job_id") != sel_base_jid:
+            sel_job = ver_map[sel_base_jid]
+            prev_files_mock, saved_params = hm.load_raw_files_as_upload_mocks(sel_base_jid)
+            prev_st = hm.load_structured_data(sel_base_jid) or {}
+            prev_meta = prev_st.get("job_meta") or {}
+            merged_params = dict(prev_meta.get("params") or {})
+            merged_params.update(saved_params or {})
+            prev_rev = sel_job.get("revision", "Rev.1")
+
+            cur_ctx = {
+                "parent_job_id": sel_base_jid,
+                "board_code": sel_base_board,
+                "prev_revision": prev_rev,
+                "next_revision": increment_revision(prev_rev),
+                "operator": sel_job.get("operator", ""),
+                "layer_count": sel_job.get("layer_count", 2),
+                "board_category": sel_job.get("board_category", "制御系"),
+                "params": merged_params,
+                "prev_summary": prev_st.get("drc_summary") or {},
+                "prev_files": prev_files_mock,
+                "mode": sel_base_mode,
+            }
+            st.session_state["recheck_context"] = cur_ctx
+            st.session_state["_synced_base_jid"] = sel_base_jid
+        else:
+            cur_ctx["mode"] = sel_base_mode
+    else:
+        if st.session_state.get("recheck_context") is not None:
+            st.session_state.pop("recheck_context", None)
+            st.session_state.pop("_synced_base_jid", None)
+
+    recheck_ctx = st.session_state.get("recheck_context")
+    default_params = (recheck_ctx or {}).get("params", {})
+    ctx_sig = (recheck_ctx or {}).get("parent_job_id") or "new"
+
+    def_offset_x = float(default_params.get("offset_x", -100.0))
+    def_offset_y = float(default_params.get("offset_y", -100.0))
+    def_panels_x = int(default_params.get("panels_x", 1))
+    def_panels_y = int(default_params.get("panels_y", 1))
+    def_vcut_v = int(default_params.get("vcut_v", 0))
+    def_vcut_h = int(default_params.get("vcut_h", 0))
+    def_factory = default_params.get("factory", "秋田")
+    factory_idx = 1 if def_factory == "東莞" else 0
+
+    if recheck_ctx:
+        mode_disp = (
+            f"改訂版 (`{recheck_ctx['board_code']}` {recheck_ctx['prev_revision']} → **{recheck_ctx['next_revision']}**)"
+            if recheck_ctx.get("mode", "revision") == "revision"
+            else f"流用ベース (`{recheck_ctx['board_code']}` {recheck_ctx['prev_revision']} → 新規型番 **Rev.1**)"
+        )
+        st.caption(f"📌 {mode_disp} ｜ 未投入の層はベース機種のファイルを自動流用します（変更した層のみアップロード可）。")
+
+    st.markdown("<hr style='margin:0.4rem 0 0.65rem 0;'>", unsafe_allow_html=True)
+
     cfg_left, cfg_right = st.columns([1.45, 1.55])
 
     with cfg_left:
@@ -110,20 +196,23 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
     with cfg_right:
         p_c1, p_c2, p_c3, p_c4 = st.columns(4)
         with p_c1:
-            offset_x = st.number_input("オフセット X (mm)", value=def_offset_x, step=1.0, format="%.1f")
-            offset_y = st.number_input("オフセット Y (mm)", value=def_offset_y, step=1.0, format="%.1f")
+            offset_x = st.number_input("オフセット X (mm)", value=def_offset_x, step=1.0, format="%.1f", key=f"inp_ox_{ctx_sig}")
+            offset_y = st.number_input("オフセット Y (mm)", value=def_offset_y, step=1.0, format="%.1f", key=f"inp_oy_{ctx_sig}")
         with p_c2:
-            panels_x = st.number_input("面付け数 (X)", min_value=1, value=def_panels_x, step=1)
-            panels_y = st.number_input("面付け数 (Y)", min_value=1, value=def_panels_y, step=1)
+            panels_x = st.number_input("面付け数 (X)", min_value=1, value=def_panels_x, step=1, key=f"inp_px_{ctx_sig}")
+            panels_y = st.number_input("面付け数 (Y)", min_value=1, value=def_panels_y, step=1, key=f"inp_py_{ctx_sig}")
         with p_c3:
-            vcut_v = st.number_input("Vカット (縦)", min_value=0, value=def_vcut_v, step=1)
-            vcut_h = st.number_input("Vカット (横)", min_value=0, value=def_vcut_h, step=1)
+            vcut_v = st.number_input("Vカット (縦)", min_value=0, value=def_vcut_v, step=1, key=f"inp_vv_{ctx_sig}")
+            vcut_h = st.number_input("Vカット (横)", min_value=0, value=def_vcut_h, step=1, key=f"inp_vh_{ctx_sig}")
         with p_c4:
-            factory = st.radio("製造工場", ["秋田", "東莞"], index=factory_idx, horizontal=True)
+            factory = st.radio("製造工場", ["秋田", "東莞"], index=factory_idx, horizontal=True, key=f"inp_fac_{ctx_sig}")
             st.write("")
             start_clicked = st.button("▶ 検査開始", type="primary", use_container_width=True)
             if start_clicked:
                 st.session_state["trigger_new_run"] = True
+                st.session_state["insp_run_id"] = uuid.uuid4().hex[:8]
+                st.session_state["draft_reviews"] = {}
+                st.session_state["_insp_review_ver"] = 0
                 st.session_state.pop("inspection_cache", None)
                 st.session_state.pop("saved_job_id", None)
 
@@ -183,15 +272,16 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
                     if inner_num != bot_num:
                         slot_files[f"inner_pt{inner_num}"] = pt_layers[inner_num]
 
+    # ベース機種選択時は確認チェックなしで未投入層を自動流用
     inherited_slots = set()
-    if recheck_ctx and inherit_prev_files:
+    if recheck_ctx:
         prev_files = recheck_ctx.get("prev_files", {})
         for slot_key, prev_f in prev_files.items():
             if slot_files.get(slot_key) is None:
                 slot_files[slot_key] = prev_f
                 inherited_slots.add(slot_key)
 
-    detected_layer_count = max(pt_layers.keys()) if pt_layers else 2
+    detected_layer_count = max(pt_layers.keys()) if pt_layers else int((recheck_ctx or {}).get("layer_count", 2))
 
     if any(slot_files.values()):
         label_defs = [
@@ -306,25 +396,6 @@ def _build_dynamic_tab_labels(results_by_cat: dict) -> list:
 
 def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: bool = True):
     stats_info = _compute_overall_stats(cache_bundle["results_by_cat"])
-    board_data = cache_bundle["board_data"]
-
-    if show_top_kpi:
-        prev_sum = (recheck_ctx or {}).get("prev_summary")
-        prev_lbl = (recheck_ctx or {}).get("prev_revision", "前回")
-        render_unified_kpi_bar(
-            overall_status=stats_info["overall_status"],
-            fail_rules=stats_info["total_fail"],
-            total_err_items=stats_info["total_err_items"],
-            pass_rules=stats_info["total_pass"],
-            skip_rules=stats_info["total_skip"],
-            board_width=float(getattr(board_data, "width", 0.0)),
-            board_height=float(getattr(board_data, "height", 0.0)),
-            panels_x=int(getattr(board_data, "panels_x", 1)),
-            panels_y=int(getattr(board_data, "panels_y", 1)),
-            prev_summary=prev_sum if recheck_ctx else None,
-            prev_label=prev_lbl,
-        )
-
     st.subheader("カテゴリ別 検査結果サマリー")
     st.dataframe(pd.DataFrame(stats_info["summary_rows"]), use_container_width=True, hide_index=True)
 
@@ -352,31 +423,45 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: b
                         st.switch_page("pages/1_history.py")
         return
 
-    inferred_code = (
-        recheck_ctx["board_code"]
-        if recheck_ctx
-        else infer_board_code_from_files(cache_bundle["files_snapshot"])
-    )
-    default_rev = recheck_ctx["next_revision"] if recheck_ctx else "Rev.1"
+    active_ctx = st.session_state.get("recheck_context")
+    is_reuse = bool(active_ctx and active_ctx.get("mode") == "reuse")
+    files_snap = cache_bundle["files_snapshot"]
+    inh_slots = set(cache_bundle.get("inherited_slots") or set())
+
+    if active_ctx and is_reuse:
+        new_only_files = {k: v for k, v in files_snap.items() if k not in inh_slots}
+        new_inferred = infer_board_code_from_files(new_only_files) if new_only_files else "UNKNOWN_BOARD"
+        inferred_code = new_inferred if new_inferred != "UNKNOWN_BOARD" else f"{active_ctx['board_code']}_NEW"
+        default_rev = "Rev.1"
+        default_note = f"{active_ctx['board_code']} ({active_ctx['prev_revision']}) からの流用"
+    elif active_ctx:
+        inferred_code = active_ctx["board_code"]
+        default_rev = active_ctx["next_revision"]
+        default_note = f"{active_ctx['prev_revision']}からの修正確認"
+    else:
+        inferred_code = infer_board_code_from_files(files_snap)
+        default_rev = "Rev.1"
+        default_note = ""
+
     default_oper = (
-        (recheck_ctx or {}).get("operator")
+        (active_ctx or {}).get("operator")
         or st.session_state.get("last_operator_name", "")
     )
     layer_opts = [1, 2, 4, 6, 8]
     def_layer = int(
-        (recheck_ctx or {}).get("layer_count")
+        (active_ctx or {}).get("layer_count")
         or cache_bundle.get("detected_layer_count", 2)
     )
     layer_idx = layer_opts.index(def_layer) if def_layer in layer_opts else 1
 
     cat_opts = ["制御系", "電源系", "通信・RF系", "センサ・I/O系", "その他"]
-    def_cat = (recheck_ctx or {}).get("board_category", "制御系")
+    def_cat = (active_ctx or {}).get("board_category", "制御系")
     cat_idx = cat_opts.index(def_cat) if def_cat in cat_opts else 0
 
     missing_important = []
-    if not cache_bundle["files_snapshot"].get("outline"):
+    if not files_snap.get("outline"):
         missing_important.append("外形ガーバー (ol)")
-    if not cache_bundle["files_snapshot"].get("top_pattern") and not cache_bundle["files_snapshot"].get("bot_pattern"):
+    if not files_snap.get("top_pattern") and not files_snap.get("bot_pattern"):
         missing_important.append("パターンガーバー (pt1/pt2等)")
     if missing_important:
         st.warning(
@@ -399,7 +484,7 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: b
 
         in_note = st.text_input(
             "検査メモ・変更点（任意）",
-            value=f"{recheck_ctx['prev_revision']}からの修正確認" if recheck_ctx else "",
+            value=default_note,
             placeholder="例: 初回DRC / CN1周辺のティアドロップ・Vカット離隔を修正",
         )
 
@@ -414,11 +499,11 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: b
                 st.error("✖ 「基板型番」と「担当者名」を入力してください。")
             else:
                 st.session_state["last_operator_name"] = in_operator.strip()
-                parent_jid = recheck_ctx["parent_job_id"] if recheck_ctx else ""
+                parent_jid = active_ctx["parent_job_id"] if active_ctx else ""
                 new_job_id = hm.save_job(
                     board=cache_bundle["board_data"],
                     results_by_category=cache_bundle["results_by_cat"],
-                    uploaded_files=cache_bundle["files_snapshot"],
+                    uploaded_files=files_snap,
                     figs=cache_bundle["captured_figs"],
                     board_code=in_board_code.strip(),
                     revision=in_revision.strip() or "Rev.1",
@@ -428,9 +513,12 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: b
                     params=cache_bundle["run_params"],
                     note=in_note.strip(),
                     parent_job_id=parent_jid,
+                    initial_reviews=st.session_state.get("draft_reviews", {}),
                 )
                 st.session_state["saved_job_id"] = new_job_id
                 st.session_state.pop("recheck_context", None)
+                st.session_state.pop("draft_reviews", None)
+                st.session_state["_reset_base_selector"] = True
                 st.rerun()
 
 
@@ -475,6 +563,24 @@ if st.session_state.get("trigger_new_run"):
                 bot_mm_file=files_snap.get("bot_mm"),
             )
 
+        # 再検査モード時は親ジョブのレビュー情報を事前ロード（パターンB自動引き継ぎ）
+        _rc_ctx = st.session_state.get("recheck_context") or {}
+        _parent_jid = str(_rc_ctx.get("parent_job_id") or "").strip()
+        parent_rev_ctx = hm.load_parent_review_context(_parent_jid) if _parent_jid else None
+        draft_reviews = st.session_state.setdefault("draft_reviews", {})
+
+        def _inherit_cat(cat_k: str, cat_res: list):
+            if parent_rev_ctx and cat_res:
+                draft_reviews.update(
+                    hm.compute_inherited_reviews(
+                        _parent_jid,
+                        board_data,
+                        {cat_k: cat_res},
+                        files_snap,
+                        parent_ctx=parent_rev_ctx,
+                    )
+                )
+
         captured_figs = {}
         (
             tab_data,
@@ -493,30 +599,35 @@ if st.session_state.get("trigger_new_run"):
         with tab_outline:
             with st.spinner("外形をチェックしています..."):
                 outline_results = run_all_outline_rules(board_data)
+                _inherit_cat("outline", outline_results)
                 with capture_plotly_figs(captured_figs, "outline"):
                     display_outline_results(outline_results, board_data)
 
         with tab_placement:
             with st.spinner("部品配置をチェックしています..."):
                 placement_results = run_all_placement_rules(board_data)
+                _inherit_cat("placement", placement_results)
                 with capture_plotly_figs(captured_figs, "placement"):
                     display_placement_results(placement_results, board_data)
 
         with tab_silk:
             with st.spinner("シルク層をチェックしています..."):
                 silk_results = run_all_silk_rules(board_data)
+                _inherit_cat("silk", silk_results)
                 with capture_plotly_figs(captured_figs, "silk"):
                     display_silk_results(silk_results, board_data)
 
         with tab_mask:
             with st.spinner("メタルマスク層をチェックしています..."):
                 mask_results = run_all_mask_rules(board_data)
+                _inherit_cat("mask", mask_results)
                 with capture_plotly_figs(captured_figs, "mask"):
                     display_mask_results(mask_results, board_data)
 
         with tab_pattern:
             with st.spinner("パターン層を解析中... (データ量により10〜20秒ほどかかります)"):
                 pattern_results = run_all_pattern_rules(board_data)
+                _inherit_cat("pattern", pattern_results)
                 with capture_plotly_figs(captured_figs, "pattern"):
                     display_pattern_results(pattern_results, board_data)
 
@@ -535,7 +646,15 @@ if st.session_state.get("trigger_new_run"):
             "files_snapshot": files_snap,
             "run_params": run_params,
             "detected_layer_count": detected_layer_count,
+            "inherited_slots": set(inherited_slots),
         }
+
+        if parent_rev_ctx and draft_reviews:
+            reappeared_cnt = sum(1 for v in draft_reviews.values() if v.get("reappeared_after_fix"))
+            msg = f"🔄 {parent_rev_ctx['parent_rev']} からレビュー内容を {len(draft_reviews)} 件引き継ぎました"
+            if reappeared_cnt > 0:
+                msg += f"（うち前回修正済の再検出: {reappeared_cnt} 件）"
+            st.toast(msg)
 
         with tab_gerber:
             display_gerber_viewer(board_data, files_snap)
@@ -550,22 +669,6 @@ elif "inspection_cache" in st.session_state:
     board_data = cache["board_data"]
     res_map = cache["results_by_cat"]
     stats_info = _compute_overall_stats(res_map)
-
-    prev_sum = (recheck_ctx or {}).get("prev_summary")
-    prev_lbl = (recheck_ctx or {}).get("prev_revision", "前回")
-    render_unified_kpi_bar(
-        overall_status=stats_info["overall_status"],
-        fail_rules=stats_info["total_fail"],
-        total_err_items=stats_info["total_err_items"],
-        pass_rules=stats_info["total_pass"],
-        skip_rules=stats_info["total_skip"],
-        board_width=float(getattr(board_data, "width", 0.0)),
-        board_height=float(getattr(board_data, "height", 0.0)),
-        panels_x=int(getattr(board_data, "panels_x", 1)),
-        panels_y=int(getattr(board_data, "panels_y", 1)),
-        prev_summary=prev_sum if recheck_ctx else None,
-        prev_label=prev_lbl,
-    )
 
     dynamic_labels = _build_dynamic_tab_labels(res_map)
     (

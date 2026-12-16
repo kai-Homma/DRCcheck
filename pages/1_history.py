@@ -7,10 +7,11 @@ from history_manager import (
     UNIFIED_MAP_HEIGHT,
     UNIFIED_PANE_RATIO,
     render_top_nav_header,
-    render_unified_kpi_bar,
     format_category_tab_label,
     increment_revision,
+    group_jobs_by_board,
 )
+
 from gerber_viewer import display_gerber_overlay_diff
 from assembly_dxf import display_assembly_dxf_tab
 
@@ -112,95 +113,147 @@ def _render_history_review_panel(
     selected_job_id: str,
     panel_suffix: str,
 ) -> None:
-    """右ペインにルール判定・レビュー判定編集（一括保存対応）を表示する"""
+    """右ペインにルール判定・レビュー判定編集（未確認のみ表示・一括保存対応）を表示する"""
+    rev_ver = st.session_state.get("_hist_review_ver", 0)
     has_any_fail = any(str(r.get("status", "")).upper() == "FAIL" for r in (rules_in_cat or []))
 
-    hdr1, hdr2 = st.columns([1.5, 1.0])
-    with hdr1:
-        st.markdown("**ルール判定・レビュー**")
-    with hdr2:
+    total_err_cnt = 0
+    unreviewed_cnt = 0
+    for rule in (rules_in_cat or []):
+        if str(rule.get("status", "")).upper() != "FAIL":
+            continue
+        r_name = rule.get("name", "")
+        for idx, _ in enumerate(rule.get("errors") or []):
+            total_err_cnt += 1
+            fb = fb_lookup.get((cat_key, r_name, idx))
+            if not fb or fb.get("judgment", "UNREVIEWED") == "UNREVIEWED":
+                unreviewed_cnt += 1
+
+    hdr_sub = f"（未確認: {unreviewed_cnt} / 全{total_err_cnt}件）" if total_err_cnt > 0 else ""
+    st.markdown(
+        f"**ルール判定・レビュー** <span style='font-size:0.8rem; color:#64748B;'>{hdr_sub}</span>",
+        unsafe_allow_html=True,
+    )
+
+    f_c1, f_c2 = st.columns(2)
+    with f_c1:
         only_fail = st.checkbox(
             "NGのみ表示",
             value=has_any_fail,
             key=f"hist_only_fail_{selected_job_id}_{cat_key}_{panel_suffix}",
         )
+    with f_c2:
+        only_unreviewed = st.checkbox(
+            "未確認のみ表示",
+            value=False,
+            key=f"hist_only_unrev_{selected_job_id}_{cat_key}_{panel_suffix}",
+        )
 
-    editable_fbs = []
-    with st.container(height=UNIFIED_MAP_HEIGHT - 60, border=True):
-        shown_count = 0
-        for rule in (rules_in_cat or []):
-            status = str(rule.get("status", "FAIL")).upper()
-            if only_fail and status != "FAIL":
-                continue
-            shown_count += 1
+    opts = list(JUDGMENT_LABELS.keys())
+    form_key = f"form_hist_rev_{selected_job_id}_{cat_key}_{panel_suffix}_{rev_ver}"
 
-            r_name = rule.get("name", "")
-            summary = rule.get("summary", "")
-            errs = rule.get("errors") or []
+    with st.form(key=form_key, border=False):
+        editable_items = []
+        with st.container(height=UNIFIED_MAP_HEIGHT - 95, border=True):
+            shown_count = 0
+            for rule in (rules_in_cat or []):
+                status = str(rule.get("status", "FAIL")).upper()
+                if (only_fail or only_unreviewed) and status != "FAIL":
+                    continue
 
-            if status == "PASS":
-                badge_html = '<span class="drc-badge drc-badge-pass">PASS</span>'
-            elif status == "SKIP":
-                badge_html = '<span class="drc-badge drc-badge-skip">SKIP</span>'
-            else:
-                badge_html = f'<span class="drc-badge drc-badge-fail">FAIL ({len(errs)}件)</span>'
+                r_name = rule.get("name", "")
+                summary = rule.get("summary", "")
+                errs = rule.get("errors") or []
 
-            st.markdown(f"{badge_html} **{r_name}**", unsafe_allow_html=True)
-            if summary:
-                st.caption(summary)
+                if only_unreviewed:
+                    visible_errs = [
+                        (idx, err_text) for idx, err_text in enumerate(errs)
+                        if (fb_lookup.get((cat_key, r_name, idx)) or {}).get("judgment", "UNREVIEWED") == "UNREVIEWED"
+                    ]
+                    if not visible_errs:
+                        continue
+                else:
+                    visible_errs = list(enumerate(errs))
 
-            for idx, err_text in enumerate(errs):
-                st.markdown(
-                    f"<div style='font-size:0.83rem; color:#B91C1C; line-height:1.38; margin-top:4px;'>"
-                    f"<b>[{idx+1}]</b> {err_text}</div>",
-                    unsafe_allow_html=True,
-                )
-                fb = fb_lookup.get((cat_key, r_name, idx))
-                if fb:
-                    editable_fbs.append(fb)
-                    opts = list(JUDGMENT_LABELS.keys())
-                    cur_j = fb["judgment"] if fb["judgment"] in opts else "UNREVIEWED"
-                    rc1, rc2 = st.columns([1.15, 1.35])
-                    with rc1:
-                        st.selectbox(
-                            "判定",
-                            options=opts,
-                            index=opts.index(cur_j),
-                            format_func=lambda k: JUDGMENT_LABELS[k],
-                            key=f"fb_j_{fb['id']}_{panel_suffix}",
-                            label_visibility="collapsed",
-                        )
-                    with rc2:
-                        st.text_input(
-                            "コメント",
-                            value=fb["comment"],
-                            placeholder="対策・判定メモ",
-                            key=f"fb_c_{fb['id']}_{panel_suffix}",
-                            label_visibility="collapsed",
-                        )
+                shown_count += 1
 
-            st.markdown("<hr style='margin:0.45rem 0;'>", unsafe_allow_html=True)
+                if status == "PASS":
+                    badge_html = '<span class="drc-badge drc-badge-pass">PASS</span>'
+                elif status == "SKIP":
+                    badge_html = '<span class="drc-badge drc-badge-skip">SKIP</span>'
+                else:
+                    badge_html = f'<span class="drc-badge drc-badge-fail">FAIL ({len(visible_errs)}件)</span>'
 
-        if shown_count == 0:
-            if only_fail:
-                st.success("🟢 このカテゴリにNG項目はありません。")
-            else:
-                st.info("表示可能なルール結果がありません。")
+                st.markdown(f"{badge_html} **{r_name}**", unsafe_allow_html=True)
+                if summary:
+                    st.caption(summary)
 
-    if editable_fbs:
-        if st.button(
+                for idx, err_text in visible_errs:
+                    fb = fb_lookup.get((cat_key, r_name, idx))
+                    inh_str = str((fb or {}).get("inherited_from") or "")
+                    tag_html = ""
+                    if inh_str.startswith("REAPPEARED:"):
+                        src_rev = inh_str.split(":", 1)[1]
+                        tag_html = f" <span style='font-size:0.74rem; color:#D97706; font-weight:600;'>⚠️ {src_rev}で修正済だが再検出</span>"
+                    elif inh_str:
+                        tag_html = f" <span style='font-size:0.74rem; color:#0284C7; font-weight:600;'>🔄 {inh_str}から引継</span>"
+
+                    st.markdown(
+                        f"<div style='font-size:0.83rem; color:#B91C1C; line-height:1.38; margin-top:4px;'>"
+                        f"<b>[{idx+1}]</b> {err_text}{tag_html}</div>",
+                        unsafe_allow_html=True,
+                    )
+                    if fb:
+                        cur_j = fb["judgment"] if fb["judgment"] in opts else "UNREVIEWED"
+                        rc1, rc2 = st.columns([1.15, 1.35])
+                        with rc1:
+                            sel_j = st.selectbox(
+                                "判定",
+                                options=opts,
+                                index=opts.index(cur_j),
+                                format_func=lambda k: JUDGMENT_LABELS[k],
+                                key=f"fb_j_{fb['id']}_{panel_suffix}_{rev_ver}",
+                                label_visibility="collapsed",
+                            )
+                        with rc2:
+                            sel_c = st.text_input(
+                                "コメント",
+                                value=fb["comment"],
+                                placeholder="対策・判定メモ",
+                                key=f"fb_c_{fb['id']}_{panel_suffix}_{rev_ver}",
+                                label_visibility="collapsed",
+                            )
+                        editable_items.append((fb, sel_j, sel_c))
+
+                st.markdown("<hr style='margin:0.45rem 0;'>", unsafe_allow_html=True)
+
+            if shown_count == 0:
+                if only_unreviewed and total_err_cnt > 0:
+                    st.success("✅ 未確認のNG項目はありません（すべて確認済みです）。")
+                elif only_fail or only_unreviewed:
+                    st.success("🟢 このカテゴリにNG項目はありません。")
+                else:
+                    st.info("表示可能なルール結果がありません。")
+
+        submitted = st.form_submit_button(
             "このタブのレビュー判定をまとめて保存",
             type="primary",
             use_container_width=True,
-            key=f"btn_save_all_fb_{selected_job_id}_{cat_key}_{panel_suffix}",
-        ):
-            rev_user = st.session_state.get("last_operator_name", "")
-            for fb in editable_fbs:
-                new_j = st.session_state.get(f"fb_j_{fb['id']}_{panel_suffix}", fb["judgment"])
-                new_c = st.session_state.get(f"fb_c_{fb['id']}_{panel_suffix}", fb["comment"])
+            disabled=(len(editable_items) == 0),
+        )
+
+    if submitted and editable_items:
+        rev_user = st.session_state.get("last_operator_name", "")
+        for fb, new_j, new_c in editable_items:
+            changed = (
+                new_j != fb["judgment"]
+                or new_c.strip() != str(fb["comment"] or "").strip()
+            )
+            if changed:
                 hm.update_error_feedback(fb["id"], new_j, reviewer=rev_user, comment=new_c)
-            st.toast("レビュー判定を保存しました")
-            st.rerun()
+        st.session_state["_hist_review_ver"] = rev_ver + 1
+        st.toast("レビュー判定を保存しました")
+        st.rerun()
 
 
 # =========================================================
@@ -214,7 +267,7 @@ if st.session_state["hist_view_mode"] == "list":
         f"(生データZIP: {stats['raw_mb']:.2f} MB / 図面・構造化データ: {stats['jobs_mb']:.2f} MB)"
     )
 
-    col_f1, col_f2, col_f3, col_f4 = st.columns([2.2, 1.5, 1.0, 1.0])
+    col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns([2.0, 1.3, 0.9, 0.9, 1.1])
     with col_f1:
         q_board = st.text_input("基板型番・メモ検索", placeholder="例: BM220 / 電源基板", key="hist_q_board")
     with col_f2:
@@ -223,28 +276,50 @@ if st.session_state["hist_view_mode"] == "list":
         q_status = st.selectbox("総合判定", ["ALL", "FAIL", "PASS"], key="hist_q_status")
     with col_f4:
         q_factory = st.selectbox("工場", ["ALL", "秋田", "東莞"], key="hist_q_factory")
+    with col_f5:
+        st.write("")
+        show_all_revs = st.checkbox("全バージョン表示", value=False, key="hist_show_all_revs")
 
-    jobs = hm.list_jobs(
-        board_code_query=q_board,
-        operator_query=q_oper,
-        status_filter=q_status,
-        factory_filter=q_factory,
-    )
+    all_jobs_raw = hm.list_jobs(limit=1000)
+    board_codes, grouped = group_jobs_by_board(all_jobs_raw)
+    ver_count_map = {code: len(jlist) for code, jlist in grouped.items()}
+
+    target_jobs = all_jobs_raw if show_all_revs else [grouped[c][0] for c in board_codes]
+
+    q_b = q_board.strip().lower()
+    q_o = q_oper.strip().lower()
+    jobs = []
+    for j in target_jobs:
+        if q_b:
+            hay = f"{j.get('board_code', '')} {j.get('job_id', '')} {j.get('note', '')}".lower()
+            if q_b not in hay:
+                continue
+        if q_o and q_o not in str(j.get("operator", "")).lower():
+            continue
+        if q_status in ("PASS", "FAIL") and j.get("overall_status") != q_status:
+            continue
+        if q_factory and q_factory != "ALL" and j.get("factory") != q_factory:
+            continue
+        jobs.append(j)
 
     if not jobs:
         st.info("条件に一致する検査履歴はまだありません。")
         st.stop()
 
     job_ids = [j["job_id"] for j in jobs]
-    st.caption("一覧表の行（左端チェック）をクリックすると、詳細・図面画面が開きます。")
+    hint_tail = "過去バージョンは詳細画面の「バージョン変遷履歴」から切り替えできます。" if not show_all_revs else ""
+    st.caption(f"一覧表の行（左端チェック）をクリックすると、詳細・図面画面が開きます。{hint_tail}")
 
     df_rows = []
     for j in jobs:
+        bc = j["board_code"]
+        v_cnt = ver_count_map.get(bc, 1)
+        rev_disp = f"{j['revision']} (全{v_cnt}版)" if (not show_all_revs and v_cnt > 1) else j["revision"]
         df_rows.append({
             "選択中": "🟢" if j["job_id"] == active_job_id else "",
             "実行日時": j["created_at"].replace("T", " ")[:19],
-            "基板型番": j["board_code"],
-            "バージョン": j["revision"],
+            "基板型番": bc,
+            "バージョン": rev_disp,
             "担当者": j["operator"] or "-",
             "工場": j["factory"],
             "判定": "🔴 FAIL" if j["overall_status"] == "FAIL" else "🟢 PASS",
@@ -426,20 +501,6 @@ with st.container(border=True):
                     del st.query_params["job_id"]
                 st.rerun()
 
-# 検査画面と統一された5列KPIサマリーカード
-render_unified_kpi_bar(
-    overall_status=summary.get("overall_status", "FAIL"),
-    fail_rules=int(summary.get("fail_count", 0)),
-    total_err_items=int(summary.get("total_error_items", 0)),
-    pass_rules=int(summary.get("pass_count", 0)),
-    skip_rules=int(summary.get("skip_count", 0)),
-    board_width=float(geom.get("width", 0.0)),
-    board_height=float(geom.get("height", 0.0)),
-    panels_x=int(geom.get("panels_x", 1)),
-    panels_y=int(geom.get("panels_y", 1)),
-    prev_summary=prev_job_summary,
-    prev_label=prev_job_label,
-)
 
 # 同一基板型番のバージョン変遷タイムライン
 if len(rev_history) >= 1:

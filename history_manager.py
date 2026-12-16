@@ -10,6 +10,7 @@ import re
 import json
 import gzip
 import uuid
+import math
 import shutil
 import zipfile
 import hashlib
@@ -368,6 +369,126 @@ def infer_board_code_from_files(uploaded_files: Dict[str, Any]) -> str:
     return "UNKNOWN_BOARD"
 
 
+def _strip_coords_from_err(text: str) -> str:
+    s = re.sub(r"\[X=[+-]?[\d.]+,\s*Y=[+-]?[\d.]+\]", "", str(text or ""))
+    s = re.sub(r"\(X:[+-]?[\d.]+,\s*Y:[+-]?[\d.]+\)", "", s)
+    return " ".join(s.split())
+
+
+def _extract_referenced_components(cat_key: str, err_text: str, comp_keys: set) -> set:
+    """エラー文中の部品RefDesを抽出（面付け添字 _1 除去・C1.0等の面取り表記誤検出防止）"""
+    if cat_key == "outline" or not err_text or not comp_keys:
+        return set()
+    raw_tokens = re.findall(r"(?<![A-Za-z0-9_.])[A-Za-z][A-Za-z0-9_\-]*(?![A-Za-z0-9_]|\.\d)", err_text)
+    matched = set()
+    for tok in raw_tokens:
+        if tok in comp_keys:
+            matched.add(tok)
+        else:
+            base = re.sub(r"_\d+$", "", tok)
+            if base in comp_keys:
+                matched.add(base)
+    return matched
+
+
+def _component_signature(comp: Any):
+    if not isinstance(comp, dict):
+        return None
+    attrs = comp.get("Attributes") or {}
+    norm_attrs = tuple(
+        sorted(
+            (str(k).strip().lower(), str(v).strip())
+            for k, v in attrs.items()
+            if str(v).strip()
+        )
+    )
+    try:
+        x_val = round(float(comp.get("X", 0.0)), 2)
+        y_val = round(float(comp.get("Y", 0.0)), 2)
+        ori_val = round(float(comp.get("Ori", 0.0)) % 360.0, 1)
+    except (TypeError, ValueError):
+        x_val = y_val = ori_val = 0.0
+    return (
+        str(comp.get("Layer", "")).strip().lower(),
+        str(comp.get("Decal", "")).strip(),
+        str(comp.get("PartType", "")).strip(),
+        x_val,
+        y_val,
+        ori_val,
+        norm_attrs,
+    )
+
+
+def _relevant_slots_for_error(cat_key: str, err_text: str) -> List[str]:
+    is_top = "【Top面】" in err_text
+    is_bot = "【Bottom面】" in err_text
+    if cat_key == "outline":
+        return ["outline", "asc"]
+    if cat_key == "placement":
+        return ["asc", "outline"]
+    if cat_key == "silk":
+        if is_top:
+            return ["asc", "top_silk", "top_mask"]
+        if is_bot:
+            return ["asc", "bot_silk", "bot_mask"]
+        return ["asc", "top_silk", "bot_silk", "top_mask", "bot_mask"]
+    if cat_key == "mask":
+        if is_top:
+            return ["asc", "top_mm", "top_mask"]
+        if is_bot:
+            return ["asc", "bot_mm", "bot_mask"]
+        return ["asc", "top_mm", "bot_mm", "top_mask", "bot_mask"]
+    if cat_key == "pattern":
+        if is_top:
+            return ["asc", "top_pattern", "outline"]
+        if is_bot:
+            return ["asc", "bot_pattern", "outline"]
+        return ["asc", "top_pattern", "bot_pattern", "outline"]
+    return ["asc"]
+
+
+def _hash_file_map(file_map: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for slot, fobj in (file_map or {}).items():
+        info = _read_upload_bytes(fobj)
+        if info is not None:
+            out[slot] = hashlib.sha256(info[1]).hexdigest()
+    return out
+
+def group_jobs_by_board(
+    jobs: List[Dict[str, Any]], exclude_job_id: str = ""
+) -> Tuple[List[str], Dict[str, List[Dict[str, Any]]]]:
+    """
+    ジョブ一覧を board_code ごとにグルーピングする。
+    - 各機種内のリストは created_at 降順（最新Revが先頭）
+    - 機種コードリスト自体も、その機種の最新 created_at 降順
+    """
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for j in (jobs or []):
+        if exclude_job_id and j.get("job_id") == exclude_job_id:
+            continue
+        code = str(j.get("board_code") or "").strip() or "UNKNOWN"
+        grouped.setdefault(code, []).append(j)
+
+    for code in grouped:
+        grouped[code].sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+
+    board_codes = sorted(
+        grouped.keys(),
+        key=lambda c: str(grouped[c][0].get("created_at") or ""),
+        reverse=True,
+    )
+    return board_codes, grouped
+
+
+def format_job_rev_label(job: Dict[str, Any]) -> str:
+    """バージョン選択ドロップダウン用の簡潔なラベルを生成する"""
+    rev = str(job.get("revision") or "Rev.1")
+    dt = str(job.get("created_at") or "")[:16].replace("T", " ")
+    oper = str(job.get("operator") or "-")
+    st_tag = "🟢PASS" if job.get("overall_status") == "PASS" else f"🔴NG:{job.get('fail_count', 0)}"
+    return f"{rev} ({dt} / {oper} / {st_tag})"
+
 # =====================================================================
 # メインクラス: HistoryManager
 # =====================================================================
@@ -446,6 +567,149 @@ class HistoryManager:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "parent_job_id" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN parent_job_id TEXT NOT NULL DEFAULT ''")
+            fb_cols = {r["name"] for r in conn.execute("PRAGMA table_info(error_feedback)").fetchall()}
+            if "inherited_from" not in fb_cols:
+                conn.execute("ALTER TABLE error_feedback ADD COLUMN inherited_from TEXT NOT NULL DEFAULT ''")
+
+    def load_parent_review_context(self, parent_job_id: str) -> Optional[Dict[str, Any]]:
+        """親ジョブのレビュー情報・部品情報・ファイルハッシュを事前読み込みする"""
+        if not parent_job_id or not parent_job_id.strip():
+            return None
+        job = self.get_job(parent_job_id.strip())
+        if not job:
+            return None
+
+        feedbacks = self.get_job_feedback(parent_job_id.strip())
+        candidates = [
+            fb for fb in feedbacks
+            if (fb.get("judgment") and fb.get("judgment") != "UNREVIEWED")
+            or str(fb.get("comment") or "").strip()
+        ]
+        if not candidates:
+            return None
+
+        structured = self.load_structured_data(parent_job_id.strip()) or {}
+        parent_files, _ = self.load_raw_files_as_upload_mocks(parent_job_id.strip())
+        return {
+            "parent_job_id": parent_job_id.strip(),
+            "parent_rev": job.get("revision", "前回"),
+            "candidates": candidates,
+            "components": structured.get("components") or {},
+            "file_hashes": _hash_file_map(parent_files),
+            "used_parent_ids": set(),
+        }
+
+    def compute_inherited_reviews(
+        self,
+        parent_job_id: str,
+        board: Any,
+        results_by_category: Dict[str, List[Dict[str, Any]]],
+        current_files: Optional[Dict[str, Any]] = None,
+        parent_ctx: Optional[Dict[str, Any]] = None,
+    ) -> Dict[Tuple[str, str, int], Dict[str, Any]]:
+        """
+        パターンB 自動引き継ぎ:
+        - 該当層ファイルが未変更、またはファイル更新後でも同一エラーかつ対象部品が未変更なら引き継ぐ
+        - 前回 FIXED（修正済）だった箇所が再検出された場合は UNREVIEWED に戻し、コメントと再検出フラグを付与
+        """
+        ctx = parent_ctx if parent_ctx is not None else self.load_parent_review_context(parent_job_id)
+        if not ctx:
+            return {}
+
+        parent_rev = ctx["parent_rev"]
+        parent_comps = ctx["components"]
+        parent_hashes = ctx["file_hashes"]
+        used_parent_ids = ctx["used_parent_ids"]
+
+        cur_comps = getattr(board, "components", {}) or {}
+        cur_hashes = _hash_file_map(current_files)
+        all_comp_keys = set(parent_comps.keys()) | set(cur_comps.keys())
+
+        by_rule: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for fb in ctx["candidates"]:
+            by_rule.setdefault((fb["category"], fb["rule_name"]), []).append(fb)
+
+        inherited: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+
+        for cat_key, rule_list in (results_by_category or {}).items():
+            for rule in (rule_list or []):
+                r_name = rule.get("name", "")
+                p_list = by_rule.get((cat_key, r_name))
+                if not p_list:
+                    continue
+
+                errs = rule.get("errors") or []
+                pts = rule.get("error_pts") or []
+
+                for idx, err_msg in enumerate(errs):
+                    err_str = str(err_msg)
+                    ex = float(pts[idx][0]) if idx < len(pts) and len(pts[idx]) >= 2 else None
+                    ey = float(pts[idx][1]) if idx < len(pts) and len(pts[idx]) >= 2 else None
+
+                    matched_fb = None
+                    for fb in p_list:
+                        if fb["id"] in used_parent_ids:
+                            continue
+                        if str(fb.get("error_text", "")) == err_str:
+                            matched_fb = fb
+                            break
+
+                    if matched_fb is None and ex is not None and ey is not None:
+                        norm_cur = _strip_coords_from_err(err_str)
+                        best_d = 0.021
+                        for fb in p_list:
+                            if fb["id"] in used_parent_ids:
+                                continue
+                            fx, fy = fb.get("error_x"), fb.get("error_y")
+                            if fx is None or fy is None:
+                                continue
+                            if _strip_coords_from_err(fb.get("error_text", "")) == norm_cur:
+                                d = math.hypot(ex - float(fx), ey - float(fy))
+                                if d < best_d:
+                                    best_d = d
+                                    matched_fb = fb
+
+                    if matched_fb is None:
+                        continue
+
+                    rel_slots = _relevant_slots_for_error(cat_key, err_str)
+                    files_unchanged = all(
+                        parent_hashes.get(sl, "") == cur_hashes.get(sl, "")
+                        for sl in rel_slots
+                    )
+
+                    if not files_unchanged:
+                        ref_comps = _extract_referenced_components(cat_key, err_str, all_comp_keys)
+                        comp_changed = any(
+                            _component_signature(parent_comps.get(rc)) != _component_signature(cur_comps.get(rc))
+                            for rc in ref_comps
+                        )
+                        if comp_changed:
+                            continue
+
+                    used_parent_ids.add(matched_fb["id"])
+                    p_judg = matched_fb.get("judgment", "UNREVIEWED")
+                    p_cmt = str(matched_fb.get("comment") or "").strip()
+                    p_rev_user = str(matched_fb.get("reviewer") or "").strip()
+
+                    if p_judg == "FIXED":
+                        inherited[(cat_key, r_name, idx)] = {
+                            "judgment": "UNREVIEWED",
+                            "comment": p_cmt,
+                            "reviewer": p_rev_user,
+                            "inherited_from": parent_rev,
+                            "reappeared_after_fix": True,
+                        }
+                    else:
+                        inherited[(cat_key, r_name, idx)] = {
+                            "judgment": p_judg if p_judg in JUDGMENT_LABELS else "UNREVIEWED",
+                            "comment": p_cmt,
+                            "reviewer": p_rev_user,
+                            "inherited_from": parent_rev,
+                            "reappeared_after_fix": False,
+                        }
+
+        return inherited
 
     def save_job(
         self,
@@ -461,6 +725,7 @@ class HistoryManager:
         params: Optional[Dict[str, Any]] = None,
         note: str = "",
         parent_job_id: str = "",
+        initial_reviews: Optional[Dict[Tuple[str, str, int], Dict[str, Any]]] = None,
     ) -> str:
         uploaded_files = uploaded_files or {}
         figs = figs or {}
@@ -493,6 +758,12 @@ class HistoryManager:
 
         input_hash, raw_zip_relpath = self._archive_raw_inputs(uploaded_files, run_params)
 
+        if initial_reviews is None and parent_job_id.strip():
+            initial_reviews = self.compute_inherited_reviews(
+                parent_job_id.strip(), board, results_by_category, uploaded_files
+            )
+        init_rev_map = initial_reviews or {}
+
         pass_cnt = fail_cnt = skip_cnt = total_err_items = 0
         feedback_rows = []
 
@@ -514,8 +785,24 @@ class HistoryManager:
                 for idx, err_msg in enumerate(errs):
                     ex = float(pts[idx][0]) if idx < len(pts) and len(pts[idx]) >= 2 else None
                     ey = float(pts[idx][1]) if idx < len(pts) and len(pts[idx]) >= 2 else None
+
+                    init_fb = init_rev_map.get((cat_key, r_name, idx)) or {}
+                    judg_val = init_fb.get("judgment", "UNREVIEWED")
+                    if judg_val not in JUDGMENT_LABELS:
+                        judg_val = "UNREVIEWED"
+                    cmt_val = str(init_fb.get("comment") or "").strip()
+                    rev_user_val = str(init_fb.get("reviewer") or "").strip()
+                    if not rev_user_val and (judg_val != "UNREVIEWED" or cmt_val):
+                        rev_user_val = operator.strip()
+                    inh_src = str(init_fb.get("inherited_from") or "").strip()
+                    if inh_src and init_fb.get("reappeared_after_fix"):
+                        inh_src = f"REAPPEARED:{inh_src}"
+
                     feedback_rows.append(
-                        (job_id, cat_key, r_name, idx, str(err_msg), ex, ey, "UNREVIEWED", "", "", created_iso)
+                        (
+                            job_id, cat_key, r_name, idx, str(err_msg),
+                            ex, ey, judg_val, rev_user_val, cmt_val, inh_src, created_iso,
+                        )
                     )
 
         overall_status = "FAIL" if fail_cnt > 0 else "PASS"
@@ -613,8 +900,8 @@ class HistoryManager:
                     """
                     INSERT OR IGNORE INTO error_feedback (
                         job_id, category, rule_name, error_index, error_text,
-                        error_x, error_y, judgment, reviewer, comment, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        error_x, error_y, judgment, reviewer, comment, inherited_from, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     feedback_rows,
                 )
@@ -829,7 +1116,7 @@ class HistoryManager:
             conn.execute(
                 """
                 UPDATE error_feedback
-                SET judgment = ?, reviewer = ?, comment = ?, updated_at = ?
+                SET judgment = ?, reviewer = ?, comment = ?, inherited_from = '', updated_at = ?
                 WHERE id = ?
                 """,
                 (judgment, reviewer.strip(), comment.strip(), now_iso, int(feedback_id)),
