@@ -1,37 +1,20 @@
 """
 assembly/asc_parser.py
 ======================
-PADS ASC パーサー（Layer 1 部品外形・ピン別パッドスタック・シルクRefDesラベル・*MISC*属性）および
-PADS仕様準拠のローカル座標変換（Rotate -> MirrorX -> Translate）・未実装判定ヘルパー
+共通 PADS ASC パーサー (asc_parser.py) の解析結果から、実装指示図（DXF）専用の
+Layer 1 部品外形プリミティブ・ピン別パッドスタックポリゴン・シルクRefDesラベル領域・
+未実装判定および正規化属性を構築するアダプタモジュール
 """
 
-import re
 import math
 from shapely.geometry import Polygon, LineString, Point, box
 from shapely.affinity import scale, rotate, translate
 from shapely.ops import unary_union, polygonize
 
+from config import UNMOUNTED_ATTR_KEYS, UNMOUNTED_KEYWORD
+from asc_parser import parse_pads_asc_text
 from assembly.gerber_centerline import clone_file, decode_text_bytes
 from geom_utils import transform_pads_point, transform_pads_geom
-
-
-def _is_decal_header(parts: list) -> bool:
-    if len(parts) < 8 or parts[1] not in ("M", "I"):
-        return False
-    if parts[0].upper() in (
-        "OPEN", "CLOSED", "CIRCLE", "COPOPN", "COPCLS", "COPCIR",
-        "COPCUT", "CIRCUT", "KPTCLS", "KPTCIR", "VALUE", "NAME", "PAD",
-    ):
-        return False
-    try:
-        float(parts[2])
-        float(parts[3])
-        for idx in range(4, min(len(parts), 9)):
-            if int(parts[idx]) < 0:
-                return False
-        return True
-    except ValueError:
-        return False
 
 
 def _sample_pads_arc(
@@ -249,285 +232,42 @@ def build_label_bbox_on_board(
         b = scale(b, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0))
     b = translate(b, xoff=xloc, yoff=yloc)
 
-    if abs(part_ori) > 1e-6:
-        b = rotate(b, part_ori, origin=(0.0, 0.0), use_radians=False)
-    if part_mirror:
-        b = scale(b, xfact=-1.0, yfact=1.0, origin=(0.0, 0.0))
-    b = translate(b, xoff=part_x, yoff=part_y)
-    return b
+    return transform_pads_geom(b, is_mirror=part_mirror, ori_deg=part_ori, ox=part_x, oy=part_y, repair_invalid=False)
 
 
-def parse_asc_decals_pads_and_attrs(asc_file_obj, board_components: dict):
+def parse_asc_decals_pads_and_attrs(asc_file_obj, board_components: dict, asc_parsed: dict = None):
     """
-    ASCから以下を抽出して返す:
-      - decal_layer1_map: {decal_name: [Layer 1 外形プリミティブ]} (mm単位)
-      - decal_pads_map:   {decal_name: {"mounted": Polygon, "opposite": Polygon}} (mm単位ローカル座標)
-      - part_fallback_map:{refdes: {"decal": str, "mirror": bool, "ori": float, "x": float, "y": float, "silk_labels": [...]}}
-      - misc_attr_map:    {refdes: {attr_name: attr_val}}
+    共通パーサー (asc_parser.py) の解析結果から以下を構築して返す:
+      - decal_layer1_map:  {decal_name: [Layer 1 外形プリミティブ]} (mm単位)
+      - decal_pads_map:    {decal_name: {"mounted": Polygon, "opposite": Polygon}} (mm単位ローカル座標)
+      - part_fallback_map: {refdes: {"decal": str, "mirror": bool, "ori": float, "x": float, "y": float, "silk_labels": [...]}}
+      - misc_attr_map:     {refdes: {attr_name: attr_val}}
+    ※ asc_parsed が渡された場合は ASC ファイルの再パースを一切行わず即座に変換する。
     """
-    safe_f = clone_file(asc_file_obj)
-    if safe_f is None:
-        return {}, {}, {}, {}
+    parsed = asc_parsed
+    if parsed is None:
+        safe_f = clone_file(asc_file_obj)
+        if safe_f is None:
+            return {}, {}, {}, {}
+        text = decode_text_bytes(safe_f.getvalue())
+        if not text:
+            return {}, {}, {}, {}
+        parsed = parse_pads_asc_text(text)
 
-    text = decode_text_bytes(safe_f.getvalue())
-    lines = text.splitlines()
-    if not lines:
-        return {}, {}, {}, {}
-
-    is_basic = "BASIC" in lines[0].upper()
-
-    section = ""
-    raw_decals = {}
-    parttype_decals = {}
-    part_raw = {}
-    misc_attrs = {}
-
-    idx = 0
-    n_lines = len(lines)
-    cur_decal_name = None
-    cur_misc_part = None
-    in_brace = False
-
-    def _parse_label_block(start_idx: int):
-        toks = lines[start_idx].strip().split()
-        if len(toks) < 10 or toks[0].upper() != "VALUE":
-            return None, start_idx + 1
-        try:
-            lx = float(toks[1])
-            ly = float(toks[2])
-            lori = float(toks[3])
-            lvl = int(toks[4])
-            lh = float(toks[5])
-            lw = float(toks[6])
-            lmir = (toks[7].upper() == "M")
-            hjust = toks[8].upper()
-            vjust = toks[9].upper()
-        except ValueError:
-            return None, start_idx + 1
-
-        next_i = start_idx + 1
-        while next_i < n_lines and not lines[next_i].strip():
-            next_i += 1
-        if next_i < n_lines and not lines[next_i].strip().startswith("*"):
-            next_i += 1
-        while next_i < n_lines and not lines[next_i].strip():
-            next_i += 1
-        lbl_kind = ""
-        if next_i < n_lines and not lines[next_i].strip().startswith("*"):
-            lbl_kind = lines[next_i].strip()
-            next_i += 1
-
-        return {
-            "x": lx, "y": ly, "ori": lori, "level": lvl,
-            "height": lh, "width": lw, "mirrored": lmir,
-            "hjust": hjust, "vjust": vjust, "kind": lbl_kind,
-        }, next_i
-
-    while idx < n_lines:
-        s = lines[idx].strip()
-        if not s or s.startswith("*REMARK*"):
-            idx += 1
-            continue
-
-        if s.startswith("*"):
-            sec_token = s.split()[0].upper()
-            if sec_token in (
-                "*PCB*", "*REUSE*", "*TEXT*", "*LINES*", "*VIA*",
-                "*PARTDECAL*", "*PARTTYPE*", "*PART*", "*ROUTE*",
-                "*CONNECTION*", "*NET*", "*MISC*", "*CLUSTER*", "*END*",
-            ):
-                section = sec_token
-                cur_decal_name = None
-                cur_misc_part = None
-                in_brace = False
-                idx += 1
-                continue
-
-        if section == "*PARTDECAL*":
-            parts = s.split()
-            if _is_decal_header(parts):
-                d_name = parts[0]
-                d_units = parts[1]
-                n_pieces = int(parts[4])
-                cur_decal_name = d_name
-                idx += 1
-                pieces = []
-                for _ in range(n_pieces):
-                    while idx < n_lines and (not lines[idx].strip() or lines[idx].strip().startswith("*REMARK*")):
-                        idx += 1
-                    if idx >= n_lines:
-                        break
-                    p_hdr = lines[idx].strip().split()
-                    if len(p_hdr) < 5:
-                        idx += 1
-                        break
-                    p_type = p_hdr[0].upper()
-                    try:
-                        n_corners = int(p_hdr[1])
-                        p_width = float(p_hdr[2])
-                        p_level = int(p_hdr[4])
-                    except ValueError:
-                        idx += 1
-                        break
-                    idx += 1
-                    coords = []
-                    for _c in range(n_corners):
-                        while idx < n_lines and not lines[idx].strip():
-                            idx += 1
-                        if idx >= n_lines:
-                            break
-                        try:
-                            c_vals = [float(tok) for tok in lines[idx].strip().split()]
-                            if len(c_vals) >= 2:
-                                coords.append(c_vals)
-                        except ValueError:
-                            pass
-                        idx += 1
-                    pieces.append((p_type, p_width, p_level, coords))
-                raw_decals[d_name] = {
-                    "units": d_units,
-                    "pieces": pieces,
-                    "terminals": [],
-                    "pads": {},
-                    "labels": [],
-                }
-                continue
-
-            if cur_decal_name and cur_decal_name in raw_decals:
-                if parts[0].upper() == "VALUE" and len(parts) >= 10:
-                    lbl_obj, next_idx = _parse_label_block(idx)
-                    if lbl_obj is not None:
-                        raw_decals[cur_decal_name]["labels"].append(lbl_obj)
-                    idx = next_idx
-                    continue
-
-                m_term = re.match(
-                    r"^T([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+(\S+)",
-                    s,
-                )
-                if m_term:
-                    raw_decals[cur_decal_name]["terminals"].append(
-                        (float(m_term.group(1)), float(m_term.group(2)), m_term.group(5))
-                    )
-                    idx += 1
-                    continue
-
-                if parts[0].upper() == "PAD" and len(parts) >= 3:
-                    pin_id = parts[1]
-                    try:
-                        n_stack = int(parts[2])
-                    except ValueError:
-                        n_stack = 0
-                    idx += 1
-                    stack_lines = []
-                    for _s in range(n_stack):
-                        while idx < n_lines and not lines[idx].strip():
-                            idx += 1
-                        if idx >= n_lines:
-                            break
-                        stack_lines.append(lines[idx].strip())
-                        idx += 1
-                    raw_decals[cur_decal_name]["pads"][pin_id] = stack_lines
-                    continue
-
-        elif section == "*PARTTYPE*":
-            parts = s.split()
-            if len(parts) >= 7 and parts[0].upper() not in ("G", "S", "SIGPIN"):
-                try:
-                    int(parts[3])
-                    int(parts[4])
-                    parttype_decals[parts[0]] = parts[1].split(":")
-                except ValueError:
-                    pass
-
-        elif section == "*PART*":
-            parts = s.split()
-            if len(parts) >= 8 and parts[0].upper() not in ("VALUE", "NAME", "REGULAR", "ITALIC", "BOLD"):
-                if parts[5] in ("U", "G") and parts[6] in ("N", "M"):
-                    try:
-                        ref_nm = parts[0]
-                        ptype_nm = parts[1]
-                        rx = float(parts[2])
-                        ry = float(parts[3])
-                        ori = float(parts[4])
-                        mir = (parts[6] == "M")
-                        alt = int(parts[7])
-                        n_lbl = int(parts[11]) if len(parts) >= 12 else 0
-                        idx += 1
-                        part_labels = []
-                        for _l in range(n_lbl):
-                            while idx < n_lines and not lines[idx].strip():
-                                idx += 1
-                            if idx >= n_lines:
-                                break
-                            lbl_obj, next_idx = _parse_label_block(idx)
-                            if lbl_obj is not None:
-                                part_labels.append(lbl_obj)
-                            idx = next_idx
-                        part_raw[ref_nm] = (ptype_nm, rx, ry, ori, mir, alt, part_labels)
-                        continue
-                    except ValueError:
-                        pass
-
-        elif section == "*MISC*":
-            if s.upper().startswith("PART "):
-                tokens = s.split(maxsplit=1)
-                if len(tokens) == 2:
-                    cur_misc_part = tokens[1].strip()
-                    misc_attrs.setdefault(cur_misc_part, {})
-            elif s == "{":
-                in_brace = True
-            elif s == "}":
-                in_brace = False
-                cur_misc_part = None
-            elif in_brace and cur_misc_part:
-                m_kv = re.match(r'^"([^"]+)"\s*(.*)$', s)
-                if m_kv:
-                    k_str = m_kv.group(1).strip()
-                    v_str = m_kv.group(2).strip().strip('"')
-                    misc_attrs[cur_misc_part][k_str] = v_str
-
-        idx += 1
-
-    calibrated_scale = 1.0 / 1_500_000.0 if is_basic else None
-    if calibrated_scale is None and board_components:
-        for ref, (_, rx, ry, _, _, _, _) in part_raw.items():
-            bc = board_components.get(ref)
-            if bc:
-                bx, by = float(bc.get("X", 0.0)), float(bc.get("Y", 0.0))
-                if abs(rx) > 1000 and abs(bx) > 0.1:
-                    calibrated_scale = bx / rx
-                    break
-                if abs(ry) > 1000 and abs(by) > 0.1:
-                    calibrated_scale = by / ry
-                    break
-
-    def _resolve_decal_scale(d_info: dict) -> float:
-        if is_basic:
-            return 1.0 / 1_500_000.0
-        if calibrated_scale is not None:
-            max_val = 0.0
-            for _, _, _, coords in d_info["pieces"]:
-                for c in coords:
-                    if c:
-                        max_val = max(max_val, abs(c[0]), abs(c[1]))
-            for tx, ty, _ in d_info["terminals"]:
-                max_val = max(max_val, abs(tx), abs(ty))
-            if max_val > 50000:
-                return calibrated_scale
-        return 0.0254 if d_info["units"] == "I" else 1.0
+    raw_decals = parsed.get("raw_decals") or {}
+    part_raw_meta = parsed.get("part_raw_meta") or {}
+    misc_attrs = parsed.get("misc_attrs") or {}
 
     decal_layer1_map = {}
     decal_pads_map = {}
-    decal_silk_labels_map = {}
 
     for d_name, d_info in raw_decals.items():
-        sc = _resolve_decal_scale(d_info)
+        sc = d_info.get("scale", parsed.get("multiplier", 1.0))
         l1_prims = []
         mounted_pad_geoms = []
         opposite_pad_geoms = []
 
-        for p_type, p_width, p_level, coords in d_info["pieces"]:
+        for p_type, p_width, p_level, coords in d_info.get("pieces", []):
             if len(coords) < 2:
                 continue
 
@@ -596,7 +336,7 @@ def parse_asc_decals_pads_and_attrs(asc_file_obj, board_components: dict):
                         opposite_pad_geoms.append(cop_poly)
 
         parsed_stacks = {}
-        for pin_id, s_lines in d_info["pads"].items():
+        for pin_id, s_lines in d_info.get("pads", {}).items():
             lvl_map = {}
             for sl in s_lines:
                 p_info = _parse_pad_stackline(sl, sc)
@@ -605,7 +345,7 @@ def parse_asc_decals_pads_and_attrs(asc_file_obj, board_components: dict):
             parsed_stacks[pin_id] = lvl_map
 
         default_stack = parsed_stacks.get("0", {})
-        for raw_tx, raw_ty, pin_id in d_info["terminals"]:
+        for raw_tx, raw_ty, pin_id in d_info.get("terminals", []):
             tx, ty = raw_tx * sc, raw_ty * sc
             pin_stack = parsed_stacks.get(pin_id, default_stack)
 
@@ -630,55 +370,14 @@ def parse_asc_decals_pads_and_attrs(asc_file_obj, board_components: dict):
         if not opp_union.is_empty and not opp_union.is_valid:
             opp_union = opp_union.buffer(0)
 
-        d_silk_lbls = []
-        for lb in d_info.get("labels", []):
-            if lb["level"] in (26, 29) and "ref" in lb["kind"].lower():
-                d_silk_lbls.append({
-                    **lb,
-                    "x": lb["x"] * sc,
-                    "y": lb["y"] * sc,
-                    "height": lb["height"] * sc,
-                    "width": lb["width"] * sc,
-                })
-
         decal_layer1_map[d_name] = l1_prims
         decal_pads_map[d_name] = {"mounted": mnt_union, "opposite": opp_union}
-        decal_silk_labels_map[d_name] = d_silk_lbls
 
-    part_fallback_map = {}
-    eff_scale = calibrated_scale or (1.0 / 1_500_000.0)
-    for ref, (ptype, rx, ry, ori, mir, alt, p_labels) in part_raw.items():
-        d_list = parttype_decals.get(ptype, [])
-        decal_nm = d_list[alt] if 0 <= alt < len(d_list) else (d_list[0] if d_list else ptype)
-
-        silk_lbls = []
-        for lb in p_labels:
-            if lb["level"] in (26, 29) and "ref" in lb["kind"].lower():
-                silk_lbls.append({
-                    **lb,
-                    "x": lb["x"] * eff_scale,
-                    "y": lb["y"] * eff_scale,
-                    "height": lb["height"] * eff_scale,
-                    "width": lb["width"] * eff_scale,
-                })
-        if not silk_lbls:
-            silk_lbls = list(decal_silk_labels_map.get(decal_nm, []))
-
-        part_fallback_map[ref] = {
-            "parttype": ptype,
-            "decal": decal_nm,
-            "x": rx * eff_scale,
-            "y": ry * eff_scale,
-            "ori": ori,
-            "mirror": mir,
-            "silk_labels": silk_lbls,
-        }
-
-    return decal_layer1_map, decal_pads_map, part_fallback_map, misc_attrs
+    return decal_layer1_map, decal_pads_map, part_raw_meta, misc_attrs
 
 
 # =========================================================
-# 3. 部品属性正規化・未実装判定・ローカル座標変換ヘルパー
+# 部品属性正規化・未実装判定・ローカル座標変換ヘルパー
 # =========================================================
 def extract_normalized_attributes(comp: dict, extra_attrs: dict = None) -> dict:
     """部品の属性情報（PART CODE / PART NAME / PART DESC / Value / MAKER / SIZE / REMARK 等）を正規化して返す"""
@@ -716,9 +415,9 @@ def is_unmounted_component(comp: dict, extra_attrs: dict = None) -> tuple[bool, 
         if not isinstance(src, dict):
             continue
         for k, v in src.items():
-            if str(k).strip().lower() in ("value", "remark"):
+            if str(k).strip().lower() in UNMOUNTED_ATTR_KEYS:
                 v_str = str(v or "").strip()
-                if "open" in v_str.lower():
+                if UNMOUNTED_KEYWORD in v_str.lower():
                     return True, f"{k}: {v_str}"
     return False, ""
 

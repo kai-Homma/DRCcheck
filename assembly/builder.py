@@ -9,6 +9,12 @@ from shapely.geometry import Polygon, LineString, MultiLineString, Point, box
 from shapely.affinity import scale, translate
 from shapely.ops import unary_union, polygonize
 
+from config import (
+    DEFAULT_OFFSET_X,
+    DEFAULT_OFFSET_Y,
+    DEFAULT_FACTORY,
+    TOOLING_PART_TYPES,
+)
 from data_parser import build_board_data
 from assembly.dxf_builder import DxfR12Builder
 from assembly.gerber_centerline import (
@@ -28,6 +34,7 @@ from assembly.asc_parser import (
     build_label_bbox_on_board,
 )
 from assembly.diff_bom import (
+    ASSY_DIFF_PATH_TOL_MM,
     split_unchanged_and_updated_paths,
     promote_zone_segments_to_diff,
     build_updated_silk_highlight_zone,
@@ -54,13 +61,13 @@ def extract_single_job_views(
     if raw_params:
         params.update(raw_params)
 
-    ox = float(params.get("offset_x", -100.0))
-    oy = float(params.get("offset_y", -100.0))
+    ox = float(params.get("offset_x", DEFAULT_OFFSET_X))
+    oy = float(params.get("offset_y", DEFAULT_OFFSET_Y))
     px = int(params.get("panels_x", 1))
     py = int(params.get("panels_y", 1))
     vv = int(params.get("vcut_v", 0))
     vh = int(params.get("vcut_h", 0))
-    factory = params.get("factory", "秋田")
+    factory = params.get("factory", DEFAULT_FACTORY)
 
     board = build_board_data(
         asc_file=clone_file(raw_files.get("asc")),
@@ -75,10 +82,10 @@ def extract_single_job_views(
     )
 
     decal_l1_map, decal_pads_map, part_fb_map, misc_attr_map = parse_asc_decals_pads_and_attrs(
-        raw_files.get("asc"), board.components
+        raw_files.get("asc"), board.components, asc_parsed=getattr(board, "asc_parsed", None)
     )
 
-    tooling_types = {"PG", "TEST-VCUT", "CMKPG"}
+    tooling_types = TOOLING_PART_TYPES
     comp_dict = board.components or {}
 
     valid_comp_pts = []
@@ -471,7 +478,7 @@ def build_assembly_drawing_bundle(
             ref_diff = []
         else:
             ol_same, ol_diff = split_unchanged_and_updated_paths(
-                a_view["board_outline"], b_view["board_outline"], tol=0.02
+                a_view["board_outline"], b_view["board_outline"], tol=ASSY_DIFF_PATH_TOL_MM
             )
 
             # 1. 更新部品の「実装部品外形」を青色へ

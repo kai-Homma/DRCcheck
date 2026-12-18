@@ -10,7 +10,12 @@ import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
 
-from ui_components import UNIFIED_MAP_HEIGHT
+from config import SESSION_CACHE_MAX_ASSY_DXF
+from ui_components import (
+    UNIFIED_MAP_HEIGHT,
+    lru_cache_get,
+    lru_cache_set,
+)
 from history_manager import group_jobs_by_board, format_job_rev_label
 from assembly.diff_bom import PART_LIST_COLUMNS
 from assembly.builder import build_assembly_drawing_bundle
@@ -208,7 +213,7 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
     cur_created_at = str(meta.get("created_at") or "")
     parent_jid = str(meta.get("parent_job_id") or "").strip()
 
-    all_jobs = hm.list_jobs(limit=1000)
+    all_jobs = hm.list_jobs(limit=None, include_review_counts=False)
     board_codes, grouped = group_jobs_by_board(all_jobs, exclude_job_id=current_job_id)
     if cur_board_code in board_codes:
         board_codes.remove(cur_board_code)
@@ -306,19 +311,12 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
 
     before_jid_arg = None if selected_before_jid == "NONE" else selected_before_jid
 
-    if "_assy_dxf_cache" not in st.session_state:
-        st.session_state["_assy_dxf_cache"] = {}
-    if "_assy_dxf_last_key" not in st.session_state:
-        st.session_state["_assy_dxf_last_key"] = {}
-
-    cache_store = st.session_state["_assy_dxf_cache"]
-    last_key_map = st.session_state["_assy_dxf_last_key"]
     cache_key = ("v7_arc_botfix", current_job_id, before_jid_arg, mirror_bottom, include_refdes)
 
     if gen_clicked:
         with st.spinner("子基板の切り出し・前回バージョンとの属性/図形差分抽出・DXF生成を実行中..."):
             try:
-                cache_store[cache_key] = build_assembly_drawing_bundle(
+                generated_bundle = build_assembly_drawing_bundle(
                     hm,
                     current_job_id,
                     current_structured,
@@ -326,17 +324,20 @@ def display_assembly_dxf_tab(hm, current_job_id: str, current_structured: dict):
                     include_refdes=include_refdes,
                     before_job_id=before_jid_arg,
                 )
-                last_key_map[current_job_id] = cache_key
+                lru_cache_set("_assy_dxf_cache", cache_key, generated_bundle, SESSION_CACHE_MAX_ASSY_DXF)
+                lru_cache_set("_assy_dxf_last_key", current_job_id, cache_key, SESSION_CACHE_MAX_ASSY_DXF * 2)
             except Exception as exc:
                 st.error(f"✖ 実装図の生成中にエラーが発生しました: {exc}")
                 return
 
-    bundle = cache_store.get(cache_key)
+    bundle = lru_cache_get("_assy_dxf_cache", cache_key)
     is_stale = False
-    if not bundle and current_job_id in last_key_map:
-        bundle = cache_store.get(last_key_map[current_job_id])
-        if bundle:
-            is_stale = True
+    if bundle is None:
+        last_key = lru_cache_get("_assy_dxf_last_key", current_job_id)
+        if last_key is not None:
+            bundle = lru_cache_get("_assy_dxf_cache", last_key)
+            if bundle is not None:
+                is_stale = True
 
     if not bundle:
         st.info("必要な時に上の **「実装図（DXF）を生成する」** をクリックすると、プレビュー・DXFダウンロードボタン・部品リストが表示されます。")

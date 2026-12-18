@@ -4,6 +4,36 @@ from shapely.geometry import box, Point, Polygon, LineString
 from shapely.affinity import translate, rotate
 from shapely.ops import unary_union, linemerge
 from shapely.strtree import STRtree
+from config import (
+    NON_INSPECT_PART_TYPES,
+    RCGMARK_PREFIX,
+)
+
+# ==========================================
+# パターン検査ルール固有の規定値・判定定数
+# ==========================================
+SMALL_2PIN_DECAL_KEYWORDS = ("0402", "0603", "1005")
+SMALL_2PIN_MAX_PIN_DIST_MM = 1.15
+
+PATTERN_RING_INNER_MM = 0.02
+PATTERN_RING_OUTER_MM = 0.05
+PATTERN_SOLID_PLANE_COVERAGE_RATIO = 0.85
+
+PATTERN_SMALL_2PIN_MAX_BRANCHES = 2
+PATTERN_LARGE_2PIN_MAX_DIFF = 1
+PATTERN_TRACE_WIDTH_TOL_MM = 0.015
+
+PATTERN_TEARDROP_TAPER_MIN_MM = 0.01
+PATTERN_TEARDROP_MIN_WIDTH_RATIO = 0.8
+
+PATTERN_OUTLINE_FORBIDDEN_BUF_MM = 0.45
+PATTERN_VCUT_FORBIDDEN_BUF_MM = 0.95
+
+PATTERN_WASTE_MIN_COPPER_RATIO = 0.3
+PATTERN_WASTE_MIN_SPLIT_REGIONS = 2
+PATTERN_ACID_TRAP_MIN_ANGLE_DEG = 60.0
+PATTERN_VIA_DEFAULT_RADIUS_MM = 0.45
+from asc_parser import ensure_asc_parsed
 from data_parser import parse_gerber_to_polygons
 from geom_utils import iter_flat_polygons, transform_pads_geom, effective_pads_angle
 
@@ -34,7 +64,7 @@ def _extract_pads_for_pattern(board, layer_name):
             continue
 
         base_ptype = comp.get('PartType', '').split('@')[0].upper()
-        if base_ptype in ('PG', 'TEST-VCUT', 'WIRERND') or base_ptype.startswith('RCGMARK'):
+        if base_ptype in NON_INSPECT_PART_TYPES or base_ptype.startswith(RCGMARK_PREFIX):
             continue
 
         cx = comp.get('X', 0.0)
@@ -56,7 +86,7 @@ def _extract_pads_for_pattern(board, layer_name):
         if is_2pin:
             pin_dist = math.hypot(terms[0]['tx'] - terms[1]['tx'], terms[0]['ty'] - terms[1]['ty'])
             d_up = d_name.upper()
-            if any(sz in d_up for sz in ('0402', '0603', '1005')) or pin_dist <= 1.15:
+            if any(sz in d_up for sz in SMALL_2PIN_DECAL_KEYWORDS) or pin_dist <= SMALL_2PIN_MAX_PIN_DIST_MM:
                 is_small_2pin = True
 
         th_pins = d_info.get('th_pins', set())
@@ -112,37 +142,19 @@ def _extract_pads_for_pattern(board, layer_name):
                     'abs_ori': abs_ori
                 })
 
-    if hasattr(board, 'asc_raw_text') and getattr(board, 'multiplier', None):
-        mult = board.multiplier
-        in_route = False
-        via_coords = set()
-        for line in board.asc_raw_text.splitlines():
-            if line.startswith('*ROUTE*'):
-                in_route = True
-            elif line.startswith('*') and not line.startswith('*REMARK*'):
-                in_route = False
-
-            if in_route and 'VIA' in line.upper():
-                parts = line.split()
-                if len(parts) >= 3:
-                    try:
-                        vx = float(parts[0]) * mult
-                        vy = float(parts[1]) * mult
-                        coord = (round(vx, 3), round(vy, 3))
-
-                        if coord not in via_coords:
-                            via_coords.add(coord)
-                            v_radius = 0.45
-                            v_poly = Point(vx, vy).buffer(v_radius, resolution=16)
-                            pads.append({
-                                'ref': 'VIA', 'pin': '-', 'poly': v_poly,
-                                'cx': vx, 'cy': vy, 'is_2pin': False, 'is_small_2pin': False,
-                                'is_rect': False, 'min_width': v_radius * 2,
-                                'plen': v_radius * 2, 'pwid': v_radius * 2,
-                                'abs_ori': 0.0
-                            })
-                    except ValueError:
-                        pass
+    via_list = getattr(board, 'via_coords', None)
+    if via_list is None and getattr(board, 'asc_raw_text', ''):
+        via_list = ensure_asc_parsed(board).get('via_coords', [])
+    for vx, vy in (via_list or []):
+        v_radius = PATTERN_VIA_DEFAULT_RADIUS_MM
+        v_poly = Point(vx, vy).buffer(v_radius, resolution=16)
+        pads.append({
+            'ref': 'VIA', 'pin': '-', 'poly': v_poly,
+            'cx': vx, 'cy': vy, 'is_2pin': False, 'is_small_2pin': False,
+            'is_rect': False, 'min_width': v_radius * 2,
+            'plen': v_radius * 2, 'pwid': v_radius * 2,
+            'abs_ori': 0.0
+        })
 
     return pads
 
@@ -207,8 +219,8 @@ def _check_pattern_traces(board, layer_name):
     tree = STRtree(chunks)
     two_pin_traces = {}  # 1005より大きい2パッド部品の左右接続本数比較用
 
-    d_in = 0.02
-    d_out = 0.05
+    d_in = PATTERN_RING_INNER_MM
+    d_out = PATTERN_RING_OUTER_MM
     max_branch_gap = (d_out - d_in) * 2.5  # 内外ライン間の最大許容距離 (0.075mm)
 
     for p in pads:
@@ -249,7 +261,7 @@ def _check_pattern_traces(board, layer_name):
         len_out_total = sum(s.length for s in segs_out)
 
         # 全周の85%以上が銅箔で覆われている場合はベタ内パッド・ベタ内VIAとみなしてスキップ
-        if len_out_total >= ring_out.length * 0.85 or len_in_total >= ring_in.length * 0.85:
+        if len_out_total >= ring_out.length * PATTERN_SOLID_PLANE_COVERAGE_RATIO or len_in_total >= ring_in.length * PATTERN_SOLID_PLANE_COVERAGE_RATIO:
             continue
 
         # 内ライン(パッド根元 +0.02mm)と実際に繋がっている外ライン(+0.05mm)の交差線分のみを抽出
@@ -267,7 +279,7 @@ def _check_pattern_traces(board, layer_name):
         if p['is_2pin']:
             if p.get('is_small_2pin', False):
                 # 1005サイズ以下: 3本以上で即NG
-                if trace_count >= 3:
+                if trace_count > PATTERN_SMALL_2PIN_MAX_BRANCHES:
                     errors_count.append(
                         f"【{layer_name}面】{p['ref']} pin{p['pin']}: "
                         f"1005以下チップ部品から配線が {trace_count} 方向に分岐して引き出されています (規定: 2本以内) "
@@ -317,7 +329,7 @@ def _check_pattern_traces(board, layer_name):
                     and s_out.length > eff_pad_width * 1.45 + 0.16
                 )
 
-                if perp_width > eff_pad_width + 0.015 or is_wrap_over:
+                if perp_width > eff_pad_width + PATTERN_TRACE_WIDTH_TOL_MM or is_wrap_over:
                     meas_w = max(perp_width, chord_out) if is_wrap_over else perp_width
                     errors_width.append(
                         f"【{layer_name}面】{p['ref']} pin{p['pin']}: "
@@ -329,7 +341,7 @@ def _check_pattern_traces(board, layer_name):
 
         # 3. ティアドロップチェック (丸形パッド, VIA, DIP)
         else:
-            required_len = min_width * 0.8
+            required_len = min_width * PATTERN_TEARDROP_MIN_WIDTH_RATIO
             for s_in, s_out in connected_branches:
                 pts_in = list(s_in.coords)
                 pts_out = list(s_out.coords)
@@ -337,7 +349,7 @@ def _check_pattern_traces(board, layer_name):
                 width_05 = math.hypot(pts_out[-1][0] - pts_out[0][0], pts_out[-1][1] - pts_out[0][1])
 
                 if width_02 > 0.05:
-                    has_teardrop = (width_02 - width_05) > 0.01
+                    has_teardrop = (width_02 - width_05) > PATTERN_TEARDROP_TAPER_MIN_MM
                     is_thick_enough = width_02 >= required_len
 
                     if not (has_teardrop or is_thick_enough):
@@ -353,7 +365,7 @@ def _check_pattern_traces(board, layer_name):
     for ref, pin_list in two_pin_traces.items():
         if len(pin_list) == 2:
             (pin1, cnt1, x1, y1, r1), (pin2, cnt2, x2, y2, r2) = pin_list
-            if abs(cnt1 - cnt2) >= 2:
+            if abs(cnt1 - cnt2) > PATTERN_LARGE_2PIN_MAX_DIFF:
                 ex, ey, ering = (x1, y1, r1) if cnt1 >= cnt2 else (x2, y2, r2)
                 errors_count.append(
                     f"【{layer_name}面】{ref}: 2パッド間の配線引き出し本数に2本以上の差があります "
@@ -390,7 +402,7 @@ def _check_outline_and_vcut_clearance(board, layer_name):
             vcut_lines.append(LineString([(minx, hy), (maxx, hy)]))
 
     vcut_union = unary_union(vcut_lines) if vcut_lines else Polygon()
-    vcut_forbidden = vcut_union.buffer(0.95) if not vcut_union.is_empty else Polygon()
+    vcut_forbidden = vcut_union.buffer(PATTERN_VCUT_FORBIDDEN_BUF_MM) if not vcut_union.is_empty else Polygon()
 
     for idx, child in enumerate(board.child_polys):
         child_vcut_forbidden = child.intersection(vcut_forbidden)
@@ -400,7 +412,7 @@ def _check_outline_and_vcut_clearance(board, layer_name):
         else:
             pure_outline_bnd = child.boundary
 
-        outline_forbidden = child.intersection(pure_outline_bnd.buffer(0.45))
+        outline_forbidden = child.intersection(pure_outline_bnd.buffer(PATTERN_OUTLINE_FORBIDDEN_BUF_MM))
 
         if not child_vcut_forbidden.is_empty:
             v_inter = pt_poly.intersection(child_vcut_forbidden)
@@ -440,14 +452,14 @@ def _check_waste_pattern(board, layer_name):
 
             cx, cy = waste.centroid.x, waste.centroid.y
 
-            if ratio < 0.3:
+            if ratio < PATTERN_WASTE_MIN_COPPER_RATIO:
                 errors.append(f"【{layer_name}面】捨て基板{idx+1}: パターンの面積率が {ratio:.1%} です (規定 30% 以上) [X={cx:.2f}, Y={cy:.2f}]")
                 error_pts.append((cx, cy))
                 debug_polys.append(waste)
 
             poly_count = len(iter_flat_polygons(pt_in_waste, min_area=0.1))
 
-            if poly_count < 2 and ratio >= 0.05:
+            if poly_count < PATTERN_WASTE_MIN_SPLIT_REGIONS and ratio >= 0.05:
                 errors.append(f"【{layer_name}面】捨て基板{idx+1}: ベタパターンが複数に分割されていません(現在 {poly_count} 領域) [X={cx:.2f}, Y={cy:.2f}]")
                 error_pts.append((cx, cy))
                 if waste not in debug_polys:
@@ -498,7 +510,7 @@ def _check_acute_angles(board, layer_name):
             angle = math.degrees(math.acos(cos_val))
 
             # 60度未満の鋭角のみをアシッドトラップとして検出
-            if angle < 60.0:
+            if angle < PATTERN_ACID_TRAP_MIN_ANGLE_DEG:
                 is_near = any(math.hypot(B[0] - ex, B[1] - ey) < 0.5 for ex, ey in error_pts)
                 if not is_near:
                     errors.append(f"【{layer_name}面】交差・屈曲部に鋭角(Acid Trap)を検出しました ({angle:.1f}度) [X={B[0]:.2f}, Y={B[1]:.2f}]")

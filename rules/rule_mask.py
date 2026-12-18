@@ -3,6 +3,23 @@ from shapely.geometry import box, Point, Polygon, LineString
 from shapely.affinity import translate, rotate, scale
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
+from config import (
+    DEFAULT_FACTORY,
+    FACTORY_MASK_SHAPE_RULES,
+    NON_INSPECT_PART_TYPES,
+    RCGMARK_PREFIX,
+    SMD_KEEPOUT_BL_MM,
+    SMD_KEEPOUT_BR_MM,
+)
+
+# ==========================================
+# メタルマスク検査ルール固有の規定値・判定定数
+# ==========================================
+MASK_OPENING_CLEARANCE_MM = 0.2
+MASK_OPENING_CLEARANCE_TOL_MM = 0.199
+MASK_PANEL_EDGE_Y_FORBIDDEN_MM = 4.0
+MASK_GANG_OPENING_AREA_RATIO = 1.8
+MASK_ROUND_CORNER_MISSING_RATIO = 0.015
 from data_parser import parse_gerber_to_polygons
 from geom_utils import iter_flat_polygons, transform_pads_geom
 
@@ -168,7 +185,7 @@ def _match_resist_openings(search_box, resist_geoms, resist_tree, allow_multi=Fa
     best_g = candidates[0][1]
 
     # 2ピン以上連結のギャング開口(1ピン枠の1.8倍以上)は、1ピン分の領域に切り出して個別判定する
-    if search_box.area > 0.001 and best_g.area > search_box.area * 1.8:
+    if search_box.area > 0.001 and best_g.area > search_box.area * MASK_GANG_OPENING_AREA_RATIO:
         clipped = best_g.intersection(search_box)
         if not clipped.is_empty and clipped.area > 0.002:
             return [clipped]
@@ -198,7 +215,7 @@ def _extract_smd_pads_for_layer(board, layer_name):
         if comp.get('Layer', 'Top') != layer_name:
             continue
         base_ptype = comp.get('PartType', '').split('@')[0].upper()
-        if base_ptype in ('PG', 'TEST-VCUT', 'WIRERND') or base_ptype.startswith('RCGMARK'):
+        if base_ptype in NON_INSPECT_PART_TYPES or base_ptype.startswith(RCGMARK_PREFIX):
             continue
 
         d_name = comp.get('Decal', '')
@@ -312,7 +329,7 @@ def _check_metal_mask_opening_for_layer(board, layer_name):
 
 
 def _check_metal_mask_shape_by_factory_for_layer(board, layer_name):
-    factory = getattr(board, 'factory', '秋田')
+    factory = getattr(board, 'factory', DEFAULT_FACTORY)
     mm_file = board.top_mm_file if layer_name == "Top" else board.bot_mm_file
     if not mm_file:
         return [], [], None, "No_Gerber"
@@ -358,17 +375,19 @@ def _check_metal_mask_shape_by_factory_for_layer(board, layer_name):
             actual_area = best_mask.area
             missing_area_ratio = (rect_area - actual_area) / rect_area if rect_area > 0 else 0
 
-            if missing_area_ratio >= 0.015:
+            if missing_area_ratio >= MASK_ROUND_CORNER_MISSING_RATIO:
                 is_rectangle = False  # 角が丸い(長丸扱い)
             else:
                 is_rectangle = True   # 角が尖っている(角型)
 
-        if factory == "秋田" and is_rectangle:
-            errors.append(f"【{layer_name}面】{p['ref']} pin{p['pin']} ({p.get('decal')}): 秋田規定(長丸)に反して「角型」です [X={p['cx']:.2f}, Y={p['cy']:.2f}]")
+        shape_rule = FACTORY_MASK_SHAPE_RULES.get(factory, FACTORY_MASK_SHAPE_RULES[DEFAULT_FACTORY])
+        req_is_rect = (shape_rule["required_shape"] == "rectangle")
+        if not req_is_rect and is_rectangle:
+            errors.append(f"【{layer_name}面】{p['ref']} pin{p['pin']} ({p.get('decal')}): {factory}規定({shape_rule['label']})に反して「角型」です [X={p['cx']:.2f}, Y={p['cy']:.2f}]")
             error_pts.append((p['cx'], p['cy']))
             debug_polys.append(best_mask)
-        elif factory == "東莞" and not is_rectangle:
-            errors.append(f"【{layer_name}面】{p['ref']} pin{p['pin']} ({p.get('decal')}): 東莞規定(角型)に反して「長丸」です [X={p['cx']:.2f}, Y={p['cy']:.2f}]")
+        elif req_is_rect and not is_rectangle:
+            errors.append(f"【{layer_name}面】{p['ref']} pin{p['pin']} ({p.get('decal')}): {factory}規定({shape_rule['label']})に反して「長丸」です [X={p['cx']:.2f}, Y={p['cy']:.2f}]")
             error_pts.append((p['cx'], p['cy']))
             debug_polys.append(best_mask)
 
@@ -389,7 +408,8 @@ def _check_mask_clearance_for_layer(board, layer_name):
 
     for i, geom in enumerate(geoms):
         minx, miny, maxx, maxy = geom.bounds
-        search_box = box(minx - 0.205, miny - 0.205, maxx + 0.205, maxy + 0.205)
+        pad_buf = MASK_OPENING_CLEARANCE_MM + 0.005
+        search_box = box(minx - pad_buf, miny - pad_buf, maxx + pad_buf, maxy + pad_buf)
         hit_result = tree.query(search_box)
 
         if hasattr(hit_result, 'tolist'):
@@ -405,10 +425,10 @@ def _check_mask_clearance_for_layer(board, layer_name):
 
             other_geom = geoms[j]
             dist = geom.distance(other_geom)
-            if dist < 0.199:
+            if dist < MASK_OPENING_CLEARANCE_TOL_MM:
                 p1, p2 = geom.centroid, other_geom.centroid
                 err_x, err_y = (p1.x + p2.x) / 2.0, (p1.y + p2.y) / 2.0
-                errors.append(f"【{layer_name}面】開口間クリアランスが {dist:.3f}mm です (規定 0.2mm 以上) [X={err_x:.2f}, Y={err_y:.2f}]")
+                errors.append(f"【{layer_name}面】開口間クリアランスが {dist:.3f}mm です (規定 {MASK_OPENING_CLEARANCE_MM:.1f}mm 以上) [X={err_x:.2f}, Y={err_y:.2f}]")
                 error_pts.append((err_x, err_y))
                 debug_polys.append(LineString([p1, p2]).buffer(0.05))
 
@@ -428,10 +448,12 @@ def _check_mask_panel_edge_for_layer(board, layer_name):
 
     min_x, min_y, max_x, max_y = ctx['entire_panel'].bounds
 
-    top_forbidden = box(min_x - 5.0, max_y - 4.0, max_x + 5.0, max_y + 5.0)
-    bot_forbidden = box(min_x - 5.0, min_y - 5.0, max_x + 5.0, min_y + 4.0)
-    bl_forbidden = box(min_x - 1.0, min_y - 1.0, min_x + 10.0, min_y + 8.0)
-    br_forbidden = box(max_x - 8.0, min_y - 1.0, max_x + 1.0, min_y + 8.0)
+    bl_w, bl_h = SMD_KEEPOUT_BL_MM
+    br_w, br_h = SMD_KEEPOUT_BR_MM
+    top_forbidden = box(min_x - 5.0, max_y - MASK_PANEL_EDGE_Y_FORBIDDEN_MM, max_x + 5.0, max_y + 5.0)
+    bot_forbidden = box(min_x - 5.0, min_y - 5.0, max_x + 5.0, min_y + MASK_PANEL_EDGE_Y_FORBIDDEN_MM)
+    bl_forbidden = box(min_x - 1.0, min_y - 1.0, min_x + bl_w, min_y + bl_h)
+    br_forbidden = box(max_x - br_w, min_y - 1.0, max_x + 1.0, min_y + br_h)
     forbidden_zone = unary_union([top_forbidden, bot_forbidden, bl_forbidden, br_forbidden])
 
     # ハイブリッド抽出した実測パッドポリゴンを面付け展開して禁止帯と照合
@@ -477,7 +499,7 @@ def _check_mask_outer_frame_for_layer(board, layer_name):
 def run_all_mask_rules(board):
     results = []
     has_mm = bool(board.top_mm_file or board.bot_mm_file)
-    factory = getattr(board, 'factory', '秋田')
+    factory = getattr(board, 'factory', DEFAULT_FACTORY)
 
     # 1. メタルマスク開口抜けチェック
     err_op_t, pts_op_t, dp_op_t, _ = _check_metal_mask_opening_for_layer(board, "Top")
@@ -496,7 +518,7 @@ def run_all_mask_rules(board):
     err_sh_b, pts_sh_b, dp_sh_b, _ = _check_metal_mask_shape_by_factory_for_layer(board, "Bottom")
     name2 = f"2. マスク開口形状チェック (工場: {factory} / Top/Bottom面)"
     err2 = err_sh_t + err_sh_b
-    req_shape = "長丸(ラウンド)" if factory == "秋田" else "角型"
+    req_shape = FACTORY_MASK_SHAPE_RULES.get(factory, FACTORY_MASK_SHAPE_RULES[DEFAULT_FACTORY])["label"]
     if err2:
         results.append(_fmt(name2, "FAIL", f"{factory}規定（{req_shape}）違反が {len(err2)} 件検出されました。", err_sh_t, pts_sh_t, dp_sh_t, err_sh_b, pts_sh_b, dp_sh_b))
     elif not has_mm:

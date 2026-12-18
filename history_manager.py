@@ -113,7 +113,7 @@ def capture_plotly_figs(fig_store: Dict[str, Any], tab_key: str):
 
 
 # =====================================================================
-# JSON シリアライズ・ファイル操作・引き継ぎ・グルーピング補助
+# JSON シリアライズ補助
 # =====================================================================
 def _to_json_safe(obj: Any) -> Any:
     if obj is None or isinstance(obj, (bool, int, float, str)):
@@ -284,7 +284,6 @@ def _hash_file_map(file_map: Optional[Dict[str, Any]]) -> Dict[str, str]:
             out[slot] = hashlib.sha256(info[1]).hexdigest()
     return out
 
-
 def group_jobs_by_board(
     jobs: List[Dict[str, Any]], exclude_job_id: str = ""
 ) -> Tuple[List[str], Dict[str, List[Dict[str, Any]]]]:
@@ -318,7 +317,6 @@ def format_job_rev_label(job: Dict[str, Any]) -> str:
     oper = str(job.get("operator") or "-")
     st_tag = "🟢PASS" if job.get("overall_status") == "PASS" else f"🔴NG:{job.get('fail_count', 0)}"
     return f"{rev} ({dt} / {oper} / {st_tag})"
-
 
 # =====================================================================
 # メインクラス: HistoryManager
@@ -377,19 +375,18 @@ class HistoryManager:
                 CREATE INDEX IF NOT EXISTS idx_jobs_board_code ON jobs(board_code, created_at ASC);
 
                 CREATE TABLE IF NOT EXISTS error_feedback (
-                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id         TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
-                    category       TEXT NOT NULL,
-                    rule_name      TEXT NOT NULL,
-                    error_index    INTEGER NOT NULL,
-                    error_text     TEXT NOT NULL,
-                    error_x        REAL,
-                    error_y        REAL,
-                    judgment       TEXT NOT NULL DEFAULT 'UNREVIEWED',
-                    reviewer       TEXT NOT NULL DEFAULT '',
-                    comment        TEXT NOT NULL DEFAULT '',
-                    inherited_from TEXT NOT NULL DEFAULT '',
-                    updated_at     TEXT NOT NULL,
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id      TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    category    TEXT NOT NULL,
+                    rule_name   TEXT NOT NULL,
+                    error_index INTEGER NOT NULL,
+                    error_text  TEXT NOT NULL,
+                    error_x     REAL,
+                    error_y     REAL,
+                    judgment    TEXT NOT NULL DEFAULT 'UNREVIEWED',
+                    reviewer    TEXT NOT NULL DEFAULT '',
+                    comment     TEXT NOT NULL DEFAULT '',
+                    updated_at  TEXT NOT NULL,
                     UNIQUE(job_id, category, rule_name, error_index)
                 );
 
@@ -814,37 +811,61 @@ class HistoryManager:
         operator_query: str = "",
         status_filter: str = "ALL",
         factory_filter: str = "ALL",
-        limit: int = 200,
+        limit: Optional[int] = None,
+        include_review_counts: bool = True,
     ) -> List[Dict[str, Any]]:
+        """
+        検査ジョブ一覧を取得する。
+        - limit=None (または <= 0) の場合は上限なしで全件取得（長期運用時の1,000件超えに対応）
+        - include_review_counts=False の場合は error_feedback 集計を省略し、プルダウン用に高速取得する
+        """
         clauses = []
         args: List[Any] = []
 
         if board_code_query.strip():
-            clauses.append("(board_code LIKE ? OR job_id LIKE ? OR note LIKE ?)")
+            clauses.append("(j.board_code LIKE ? OR j.job_id LIKE ? OR j.note LIKE ?)")
             q = f"%{board_code_query.strip()}%"
             args.extend([q, q, q])
         if operator_query.strip():
-            clauses.append("operator LIKE ?")
+            clauses.append("j.operator LIKE ?")
             args.append(f"%{operator_query.strip()}%")
         if status_filter in ("PASS", "FAIL"):
-            clauses.append("overall_status = ?")
+            clauses.append("j.overall_status = ?")
             args.append(status_filter)
         if factory_filter and factory_filter != "ALL":
-            clauses.append("factory = ?")
+            clauses.append("j.factory = ?")
             args.append(factory_filter)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"""
-            SELECT
-                j.*,
-                (SELECT COUNT(*) FROM error_feedback ef
-                 WHERE ef.job_id = j.job_id AND ef.judgment != 'UNREVIEWED') AS reviewed_count
-            FROM jobs j
-            {where_sql}
-            ORDER BY j.created_at DESC
-            LIMIT ?
-        """
-        args.append(int(limit))
+        limit_sql = ""
+        if limit is not None and int(limit) > 0:
+            limit_sql = "LIMIT ?"
+            args.append(int(limit))
+
+        if include_review_counts:
+            sql = f"""
+                SELECT
+                    j.*,
+                    COALESCE(ef_cnt.reviewed_count, 0) AS reviewed_count
+                FROM jobs j
+                LEFT JOIN (
+                    SELECT job_id, COUNT(*) AS reviewed_count
+                    FROM error_feedback
+                    WHERE judgment != 'UNREVIEWED'
+                    GROUP BY job_id
+                ) ef_cnt ON ef_cnt.job_id = j.job_id
+                {where_sql}
+                ORDER BY j.created_at DESC
+                {limit_sql}
+            """
+        else:
+            sql = f"""
+                SELECT j.*
+                FROM jobs j
+                {where_sql}
+                ORDER BY j.created_at DESC
+                {limit_sql}
+            """
 
         with self._connect() as conn:
             rows = conn.execute(sql, args).fetchall()

@@ -21,6 +21,23 @@ from viewer import (
     display_pattern_results,
 )
 
+from config import (
+    DEFAULT_DATA_STORE_DIR,
+    FACTORIES,
+    DEFAULT_FACTORY,
+    LAYER_COUNT_OPTIONS,
+    DEFAULT_LAYER_COUNT,
+    BOARD_CATEGORY_OPTIONS,
+    DEFAULT_BOARD_CATEGORY,
+    DEFAULT_OFFSET_X,
+    DEFAULT_OFFSET_Y,
+    DEFAULT_PANELS_X,
+    DEFAULT_PANELS_Y,
+    DEFAULT_VCUT_V,
+    DEFAULT_VCUT_H,
+    UPLOAD_ALLOWED_EXTENSIONS,
+    LAYER_FILE_TOKENS,
+)
 from ui_components import (
     render_top_nav_header,
     format_category_tab_label,
@@ -34,7 +51,6 @@ from history_manager import (
     group_jobs_by_board,
     format_job_rev_label,
 )
-
 st.set_page_config(layout="wide", page_title="DRCチェッカー - 検査", initial_sidebar_state="collapsed")
 
 # 共有URL (?job_id=xxx) がトップページに直接アクセスされた場合は履歴ページへ自動転送
@@ -42,7 +58,7 @@ if hasattr(st, "query_params") and st.query_params.get("job_id"):
     if hasattr(st, "switch_page"):
         st.switch_page("pages/1_history.py")
 
-hm = HistoryManager(base_dir="data_store")
+hm = HistoryManager(base_dir=DEFAULT_DATA_STORE_DIR)
 
 # サイドバー廃止・最上部「検査」「履歴」切替ヘッダーバー表示
 render_top_nav_header(active_page="inspect", page_subtitle="新規検査・バージョン更新チェック")
@@ -71,7 +87,7 @@ if st.session_state.pop("_reset_base_selector", False):
     st.session_state["insp_base_mode"] = "revision"
     st.session_state.pop("_synced_base_jid", None)
 
-all_hist_jobs = hm.list_jobs(limit=1000)
+all_hist_jobs = hm.list_jobs(limit=None, include_review_counts=False)
 avail_board_codes, grouped_boards = group_jobs_by_board(all_hist_jobs)
 
 # 履歴ページ「修正版を再検査」から遷移してきた場合はセレクタへ初期同期
@@ -148,8 +164,8 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
                 "prev_revision": prev_rev,
                 "next_revision": increment_revision(prev_rev),
                 "operator": sel_job.get("operator", ""),
-                "layer_count": sel_job.get("layer_count", 2),
-                "board_category": sel_job.get("board_category", "制御系"),
+                "layer_count": sel_job.get("layer_count", DEFAULT_LAYER_COUNT),
+                "board_category": sel_job.get("board_category", DEFAULT_BOARD_CATEGORY),
                 "params": merged_params,
                 "prev_summary": prev_st.get("drc_summary") or {},
                 "prev_files": prev_files_mock,
@@ -168,14 +184,15 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
     default_params = (recheck_ctx or {}).get("params", {})
     ctx_sig = (recheck_ctx or {}).get("parent_job_id") or "new"
 
-    def_offset_x = float(default_params.get("offset_x", -100.0))
-    def_offset_y = float(default_params.get("offset_y", -100.0))
-    def_panels_x = int(default_params.get("panels_x", 1))
-    def_panels_y = int(default_params.get("panels_y", 1))
-    def_vcut_v = int(default_params.get("vcut_v", 0))
-    def_vcut_h = int(default_params.get("vcut_h", 0))
-    def_factory = default_params.get("factory", "秋田")
-    factory_idx = 1 if def_factory == "東莞" else 0
+    def_offset_x = float(default_params.get("offset_x", DEFAULT_OFFSET_X))
+    def_offset_y = float(default_params.get("offset_y", DEFAULT_OFFSET_Y))
+    def_panels_x = int(default_params.get("panels_x", DEFAULT_PANELS_X))
+    def_panels_y = int(default_params.get("panels_y", DEFAULT_PANELS_Y))
+    def_vcut_v = int(default_params.get("vcut_v", DEFAULT_VCUT_V))
+    def_vcut_h = int(default_params.get("vcut_h", DEFAULT_VCUT_H))
+    def_factory = default_params.get("factory", DEFAULT_FACTORY)
+    factory_list = list(FACTORIES)
+    factory_idx = factory_list.index(def_factory) if def_factory in factory_list else 0
 
     if recheck_ctx:
         mode_disp = (
@@ -192,7 +209,7 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
     with cfg_left:
         uploaded_files = st.file_uploader(
             "設計データ群（.asc / .pho / .gbr / .drl 等をまとめてドラッグ＆ドロップ）",
-            type=["asc", "art", "gbr", "gto", "gts", "gbo", "gbs", "gtp", "gbp", "pho", "mm1", "mm2", "drl"],
+            type=UPLOAD_ALLOWED_EXTENSIONS,
             accept_multiple_files=True,
         )
 
@@ -208,7 +225,7 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
             vcut_v = st.number_input("Vカット (縦)", min_value=0, value=def_vcut_v, step=1, key=f"inp_vv_{ctx_sig}")
             vcut_h = st.number_input("Vカット (横)", min_value=0, value=def_vcut_h, step=1, key=f"inp_vh_{ctx_sig}")
         with p_c4:
-            factory = st.radio("製造工場", ["秋田", "東莞"], index=factory_idx, horizontal=True, key=f"inp_fac_{ctx_sig}")
+            factory = st.radio("製造工場", factory_list, index=factory_idx, horizontal=True, key=f"inp_fac_{ctx_sig}")
             st.write("")
             start_clicked = st.button("▶ 検査開始", type="primary", use_container_width=True)
             if start_clicked:
@@ -245,19 +262,19 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
                 slot_files["asc"] = f
             elif name.endswith(".drl"):
                 slot_files["drill"] = f
-            elif name.endswith(".gtp") or _match_layer_token(stem, ["mm1"]):
+            elif name.endswith(".gtp") or _match_layer_token(stem, LAYER_FILE_TOKENS["top_mm"]):
                 slot_files["top_mm"] = f
-            elif name.endswith(".gbp") or _match_layer_token(stem, ["mm2"]):
+            elif name.endswith(".gbp") or _match_layer_token(stem, LAYER_FILE_TOKENS["bot_mm"]):
                 slot_files["bot_mm"] = f
-            elif name.endswith(".gto") or _match_layer_token(stem, ["sst", "top_silk", "topsilk", "silkt", "si1"]):
+            elif name.endswith(".gto") or _match_layer_token(stem, LAYER_FILE_TOKENS["top_silk"]):
                 slot_files["top_silk"] = f
-            elif name.endswith(".gts") or _match_layer_token(stem, ["smt", "top_mask", "topmask", "maskt", "sr1"]):
+            elif name.endswith(".gts") or _match_layer_token(stem, LAYER_FILE_TOKENS["top_mask"]):
                 slot_files["top_mask"] = f
-            elif name.endswith(".gbo") or _match_layer_token(stem, ["ssb", "bot_silk", "botsilk", "silkb", "si2"]):
+            elif name.endswith(".gbo") or _match_layer_token(stem, LAYER_FILE_TOKENS["bot_silk"]):
                 slot_files["bot_silk"] = f
-            elif name.endswith(".gbs") or _match_layer_token(stem, ["smb", "bot_mask", "botmask", "maskb", "sr2"]):
+            elif name.endswith(".gbs") or _match_layer_token(stem, LAYER_FILE_TOKENS["bot_mask"]):
                 slot_files["bot_mask"] = f
-            elif _match_layer_token(stem, ["ol", "outline"]):
+            elif _match_layer_token(stem, LAYER_FILE_TOKENS["outline"]):
                 slot_files["outline"] = f
             else:
                 m_pt = re.search(r"(?:^|[_\-])pt(\d+)(?:$|[_\-])", stem) or re.search(r"pt(\d+)$", stem)
@@ -450,15 +467,15 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: b
         (active_ctx or {}).get("operator")
         or st.session_state.get("last_operator_name", "")
     )
-    layer_opts = [1, 2, 4, 6, 8]
+    layer_opts = LAYER_COUNT_OPTIONS
     def_layer = int(
         (active_ctx or {}).get("layer_count")
-        or cache_bundle.get("detected_layer_count", 2)
+        or cache_bundle.get("detected_layer_count", DEFAULT_LAYER_COUNT)
     )
     layer_idx = layer_opts.index(def_layer) if def_layer in layer_opts else 1
 
-    cat_opts = ["制御系", "電源系", "通信・RF系", "センサ・I/O系", "その他"]
-    def_cat = (active_ctx or {}).get("board_category", "制御系")
+    cat_opts = BOARD_CATEGORY_OPTIONS
+    def_cat = (active_ctx or {}).get("board_category", DEFAULT_BOARD_CATEGORY)
     cat_idx = cat_opts.index(def_cat) if def_cat in cat_opts else 0
 
     missing_important = []

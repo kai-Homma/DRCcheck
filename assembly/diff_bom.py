@@ -8,26 +8,16 @@ assembly/diff_bom.py
 from shapely.geometry import Polygon, LineString, MultiLineString
 from shapely.ops import unary_union
 
+from config import PART_LIST_COLUMNS
+
+# 実装図・BOM差分判定の内部許容誤差
+ASSY_DIFF_POS_TOL_MM = 0.02
+ASSY_DIFF_ORI_TOL_DEG = 0.1
+ASSY_DIFF_PATH_TOL_MM = 0.02
 from assembly.gerber_centerline import iter_flat_polygons, iter_linestrings
 
 
-PART_LIST_COLUMNS = [
-    "RefDes",
-    "PART CODE",
-    "PART NAME",
-    "PART DESC",
-    "Value",
-    "MAKER",
-    "SIZE",
-    "X",
-    "Y",
-    "Ori",
-    "Layer",
-    "REMARK",
-]
-
-
-def split_unchanged_and_updated_paths(after_paths: list, before_paths: list, tol: float = 0.02):
+def split_unchanged_and_updated_paths(after_paths: list, before_paths: list, tol: float = ASSY_DIFF_PATH_TOL_MM):
     if not after_paths:
         return [], []
     if not before_paths:
@@ -188,13 +178,13 @@ def evaluate_component_changes(ref: str, after_lookup: dict, before_lookup: dict
             is_updated = True
 
     # 座標（X, Y）・角度（Ori）の比較
-    if abs(a_st["x"] - b_st["x"]) > 0.02 or abs(a_st["disp_x"] - b_st["disp_x"]) > 0.02:
+    if abs(a_st["x"] - b_st["x"]) > ASSY_DIFF_POS_TOL_MM or abs(a_st["disp_x"] - b_st["disp_x"]) > ASSY_DIFF_POS_TOL_MM:
         changed_cols.add("X")
         is_updated = True
-    if abs(a_st["y"] - b_st["y"]) > 0.02 or abs(a_st["disp_y"] - b_st["disp_y"]) > 0.02:
+    if abs(a_st["y"] - b_st["y"]) > ASSY_DIFF_POS_TOL_MM or abs(a_st["disp_y"] - b_st["disp_y"]) > ASSY_DIFF_POS_TOL_MM:
         changed_cols.add("Y")
         is_updated = True
-    if abs(((a_st["ori"] - b_st["ori"] + 180.0) % 360.0) - 180.0) > 0.1:
+    if abs(((a_st["ori"] - b_st["ori"] + 180.0) % 360.0) - 180.0) > ASSY_DIFF_ORI_TOL_DEG:
         changed_cols.add("Ori")
         is_updated = True
 

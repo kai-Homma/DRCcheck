@@ -1,3 +1,12 @@
+"""
+data_model.py
+=============
+基板の全情報を統合管理するデータモデル
+"""
+
+from config import DEFAULT_FACTORY
+
+
 class BoardData:
     """基板の全情報を統合管理するデータモデル"""
     def __init__(self):
@@ -7,7 +16,11 @@ class BoardData:
         self.offset_y = 0.0
         self.panels_x = 1
         self.panels_y = 1
+        self.factory = DEFAULT_FACTORY
         self.asc_raw_text = ""
+
+        # 統合ASCパーサー結果 (asc_parser.parse_pads_asc_text の出力)
+        self.asc_parsed = None
 
         # 外形・面付けデータ
         self.outline_lines = []
@@ -19,18 +32,25 @@ class BoardData:
         self.width = 0.0
         self.height = 0.0
 
-        self.v_cuts = []          
-        self.h_cuts = []          
-        self.child_polys = []     
-        self.waste_polys = []     
-        self.slit_polys = []      
+        self.v_cuts = []
+        self.h_cuts = []
+        self.child_polys = []
+        self.waste_polys = []
+        self.slit_polys = []
+        self.interpolated_polys = []
         self.child_centers = []
         self.child_rel_centroids = []
 
-        # 部品データ
+        # ASC寸法線・VIAデータ
+        self.vcut_dimension_items = []
+        self.press_guide_dimension_items = []
+        self.via_coords = []
+
+        # 部品・デカールデータ
         self.components = {}
         self.parttype_decals = {}
         self.decal_pads = {}
+        self.decal_pad_defs = {}
 
         # シルク・テキストデータ
         self.silk_texts = []

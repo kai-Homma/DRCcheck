@@ -15,12 +15,18 @@ import plotly.graph_objects as go
 from shapely.geometry import Polygon, Point, MultiPolygon
 from shapely.affinity import translate
 
+from config import (
+    SESSION_CACHE_MAX_DIFF_ZIPS,
+    SESSION_CACHE_MAX_DIFF_XY,
+)
 from data_parser import parse_gerber_to_polygons
 from geom_utils import geom_to_xy_arrays
 from ui_components import (
     UNIFIED_MAP_HEIGHT,
     UNIFIED_PANE_RATIO,
     render_plotly_map,
+    lru_cache_get,
+    lru_cache_set,
 )
 from history_manager import (
     group_jobs_by_board,
@@ -221,16 +227,13 @@ def _get_or_build_job_layer_xy(
     sk: str,
     tolerance: float = 0.025,
 ):
-    if "_diff_xy_cache" not in st.session_state:
-        st.session_state["_diff_xy_cache"] = {}
-    xy_cache = st.session_state["_diff_xy_cache"]
-
     mem_key = (jid, sk, round(ox, 2), round(oy, 2))
-    if mem_key in xy_cache:
-        return xy_cache[mem_key]
+    cached_xy = lru_cache_get("_diff_xy_cache", mem_key)
+    if cached_xy is not None:
+        return cached_xy
 
     if files_dict.get(sk) is None:
-        xy_cache[mem_key] = ([], [])
+        lru_cache_set("_diff_xy_cache", mem_key, ([], []), SESSION_CACHE_MAX_DIFF_XY)
         return [], []
 
     disk_path = _get_disk_cache_path(hm, jid, sk, ox, oy)
@@ -240,14 +243,14 @@ def _get_or_build_job_layer_xy(
                 payload = json.load(f)
             res = (payload.get("x", []), payload.get("y", []))
             if res[0] and res[1]:
-                xy_cache[mem_key] = res
+                lru_cache_set("_diff_xy_cache", mem_key, res, SESSION_CACHE_MAX_DIFF_XY)
                 return res
         except Exception:
             pass
 
     poly = _get_layer_polygon_from_file(files_dict.get(sk), sk, ox, oy)
     x_all, y_all = geom_to_xy_arrays(poly, tolerance=tolerance)
-    xy_cache[mem_key] = (x_all, y_all)
+    lru_cache_set("_diff_xy_cache", mem_key, (x_all, y_all), SESSION_CACHE_MAX_DIFF_XY)
 
     if x_all and y_all:
         try:
@@ -378,7 +381,7 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
     cur_created_at = str(meta.get("created_at") or "")
     parent_jid = str(meta.get("parent_job_id") or "").strip()
 
-    all_jobs = hm.list_jobs(limit=1000)
+    all_jobs = hm.list_jobs(limit=None, include_review_counts=False)
     board_codes, grouped = group_jobs_by_board(all_jobs, exclude_job_id=current_job_id)
 
     if not board_codes:
@@ -433,15 +436,14 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
             key=f"diff_before_ver_{current_job_id}_{before_board}",
         )
 
-    if "_diff_zip_cache" not in st.session_state:
-        st.session_state["_diff_zip_cache"] = {}
-    zip_cache = st.session_state["_diff_zip_cache"]
-
     def _load_job_raw(jid: str):
-        if jid not in zip_cache or not zip_cache[jid][0]:
-            loaded = hm.load_raw_files_as_upload_mocks(jid)
-            zip_cache[jid] = loaded if loaded else ({}, {})
-        return zip_cache[jid]
+        cached = lru_cache_get("_diff_zip_cache", jid)
+        if cached is not None and cached[0]:
+            return cached
+        loaded = hm.load_raw_files_as_upload_mocks(jid)
+        val = loaded if loaded else ({}, {})
+        lru_cache_set("_diff_zip_cache", jid, val, SESSION_CACHE_MAX_DIFF_ZIPS)
+        return val
 
     after_files, after_raw_params = _load_job_raw(current_job_id)
     before_files, before_raw_params = _load_job_raw(before_job_id)

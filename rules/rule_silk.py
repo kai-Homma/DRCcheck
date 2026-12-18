@@ -4,6 +4,26 @@ from shapely.geometry import Point, Polygon, box
 from shapely.affinity import translate, rotate
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
+from config import (
+    NON_INSPECT_PART_TYPES,
+    RCGMARK_PREFIX,
+)
+
+# ==========================================
+# シルク検査ルール固有の規定値・判定定数
+# ==========================================
+SILK_EXPECTED_LINE_WIDTH_MM = 0.2
+SILK_LINE_WIDTH_TOL_MM = 0.01
+SILK_LOGO_KEYWORD = "TANITA"
+
+SILK_LOT_SEAL_SIZE_MM = (4.0, 10.0)
+SILK_QRCODE_SIZE_MM = (8.0, 8.0)
+SILK_SOLID_AREA_TOL_MM = 0.25
+
+CAP_PAIR_MAX_DIST_MM = 5.0
+CAP_PAIR_ENCLOSURE_BAND_MM = 0.5
+CAP_PAIR_MIN_SIDES = 3
+CAP_PAIR_SIDE_MIN_AREA_MM2 = 0.015
 from data_parser import parse_gerber_to_polygons
 from geom_utils import iter_flat_polygons, transform_pads_geom, is_bottom_layer
 
@@ -145,7 +165,7 @@ def check_silk_ref_des_presence(board):
         ptype = comp.get('PartType', '')
         base_ptype = (ptype.split('@')[0] if '@' in ptype else ptype).upper()
 
-        if base_ptype in ('PG', 'TEST-VCUT', 'WIRERND') or base_ptype.startswith('RCGMARK'):
+        if base_ptype in NON_INSPECT_PART_TYPES or base_ptype.startswith(RCGMARK_PREFIX):
             continue
 
         checked_count += 1
@@ -308,8 +328,8 @@ def check_silk_angles(board):
 # ==========================================
 # 3. シルク線幅チェック (ガーバー基準 / 0.2mm)
 # ==========================================
-def check_silk_line_width(board, expected_width=0.2):
-    name = "3. シルク線幅チェック (0.2mm)"
+def check_silk_line_width(board, expected_width=SILK_EXPECTED_LINE_WIDTH_MM):
+    name = f"3. シルク線幅チェック ({expected_width:.1f}mm)"
     if not _has_any_silk_gerber(board):
         return _fmt(name, "SKIP", "シルクガーバーファイルがアップロードされていないためスキップしました。")
 
@@ -323,7 +343,7 @@ def check_silk_line_width(board, expected_width=0.2):
 
     for text in gerber_texts:
         lw = text.get('LineWidth', 0.0)
-        if abs(lw - expected_width) > 0.01:
+        if abs(lw - expected_width) > SILK_LINE_WIDTH_TOL_MM:
             t_str = text.get('TextStr', '')
             t_type = text.get('Type', '')
             is_top = (text.get('Layer') == '26')
@@ -364,7 +384,7 @@ def check_tanita_logo(board):
         return _fmt(name, "SKIP", "シルクガーバーファイルがアップロードされていないためスキップしました。")
 
     gerber_texts = _get_cached_gerber_silk_texts(board)
-    logo_texts = [t for t in gerber_texts if 'TANITA' in t.get('TextStr', '').upper()]
+    logo_texts = [t for t in gerber_texts if SILK_LOGO_KEYWORD in t.get('TextStr', '').upper()]
 
     if not logo_texts:
         return _fmt(
@@ -520,7 +540,7 @@ def _check_solid_silk_area(board, req_w, req_h, area_label, rule_num=7):
     req_short = min(req_w, req_h)
     req_long = max(req_w, req_h)
     min_area = req_w * req_h * 0.85
-    tol = 0.25
+    tol = SILK_SOLID_AREA_TOL_MM
 
     candidates = []
     for side in ('Top', 'Bottom'):
@@ -600,11 +620,11 @@ def _check_solid_silk_area(board, req_w, req_h, area_label, rule_num=7):
 
 
 def check_lot_seal_area(board):
-    return _check_solid_silk_area(board, 4.0, 10.0, "ロットシール貼付用", rule_num=7)
+    return _check_solid_silk_area(board, SILK_LOT_SEAL_SIZE_MM[0], SILK_LOT_SEAL_SIZE_MM[1], "ロットシール貼付用", rule_num=7)
 
 
 def check_qrcode_area(board):
-    return _check_solid_silk_area(board, 8.0, 8.0, "QRコード印字用", rule_num=8)
+    return _check_solid_silk_area(board, SILK_QRCODE_SIZE_MM[0], SILK_QRCODE_SIZE_MM[1], "QRコード印字用", rule_num=8)
 
 
 # ==========================================
@@ -673,7 +693,7 @@ def check_condenser_pair_enclosure(board):
                 if comp.get('Layer') == base_comp.get('Layer'):
                     dist = math.hypot(comp.get('X', 0.0) - base_comp.get('X', 0.0),
                                       comp.get('Y', 0.0) - base_comp.get('Y', 0.0))
-                    if dist <= 5.0:
+                    if dist <= CAP_PAIR_MAX_DIST_MM:
                         pairs.append((base_ref, ref, base_comp, comp))
 
     if not pairs:
@@ -713,7 +733,7 @@ def check_condenser_pair_enclosure(board):
         combined_pads = unary_union(pads_c1 + pads_c2)
         min_x, min_y, max_x, max_y = combined_pads.bounds
 
-        band = 0.5
+        band = CAP_PAIR_ENCLOSURE_BAND_MM
         zone_top   = box(min_x + 0.05, max_y,        max_x - 0.05, max_y + band)
         zone_bot   = box(min_x + 0.05, min_y - band, max_x - 0.05, min_y)
         zone_left  = box(min_x - band, min_y + 0.05, min_x,        max_y - 0.05)
@@ -725,10 +745,10 @@ def check_condenser_pair_enclosure(board):
             if len(hit_idxs) > 0:
                 clipped = [fps[int(i)].intersection(z) for i in hit_idxs]
                 valid_clips = [c for c in clipped if not c.is_empty]
-                if valid_clips and unary_union(valid_clips).area >= 0.015:
+                if valid_clips and unary_union(valid_clips).area >= CAP_PAIR_SIDE_MIN_AREA_MM2:
                     detected_sides.append(side_name)
 
-        if len(detected_sides) < 3:
+        if len(detected_sides) < CAP_PAIR_MIN_SIDES:
             det_str = " / ".join(detected_sides) if detected_sides else "検出なし"
             errors.append(
                 f"【{layer}面】コンデンサ排他ペア {base_ref} / {s_ref}: シルク囲みが不足しています (検出: {det_str} [{len(detected_sides)}辺 / 規定: 3辺以上]) [X={cx:.2f}, Y={cy:.2f}]"

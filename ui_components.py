@@ -2,10 +2,12 @@
 ui_components.py
 ================
 検査画面（app.py / viewer.py）・履歴画面（pages/1_history.py）・
-ガーバービューワー（gerber_viewer.py）・実装図（assembly_dxf.py）で
-共通利用するUIデザインシステム・ナビゲーション・図面描画・レビューパネルモジュール
+ガーバービューワー（gerber_viewer.py）・実装図（assembly/ui.py）で
+共通利用するUIデザインシステム・ナビゲーション・図面描画・レビューパネル・
+上限付きセッションLRUキャッシュモジュール
 """
 
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import streamlit as st
 
@@ -45,6 +47,46 @@ COMMON_LEGEND_LAYOUT: Dict[str, Any] = dict(
     font=dict(size=11),
     bgcolor="rgba(0,0,0,0)",
 )
+
+
+# =====================================================================
+# 上限付きセッション LRU キャッシュヘルパー
+# =====================================================================
+def get_session_lru_cache(state_key: str) -> OrderedDict:
+    """
+    st.session_state[state_key] を OrderedDict として安全に取得・初期化する。
+    既存の通常 dict が入っている場合も OrderedDict へ変換して互換性を維持する。
+    """
+    existing = st.session_state.get(state_key)
+    if isinstance(existing, OrderedDict):
+        return existing
+    if isinstance(existing, dict):
+        od = OrderedDict(existing)
+        st.session_state[state_key] = od
+        return od
+    od = OrderedDict()
+    st.session_state[state_key] = od
+    return od
+
+
+def lru_cache_get(state_key: str, item_key: Any, default: Any = None) -> Any:
+    """LRU キャッシュから値を取得し、ヒット時は最新使用位置へ移動する。"""
+    cache = get_session_lru_cache(state_key)
+    if item_key in cache:
+        cache.move_to_end(item_key)
+        return cache[item_key]
+    return default
+
+
+def lru_cache_set(state_key: str, item_key: Any, value: Any, max_items: int) -> None:
+    """LRU キャッシュへ値を格納し、max_items を超過した最古エントリを自動破棄する。"""
+    cache = get_session_lru_cache(state_key)
+    if item_key in cache:
+        cache.move_to_end(item_key)
+    cache[item_key] = value
+    limit = max(1, int(max_items))
+    while len(cache) > limit:
+        cache.popitem(last=False)
 
 
 # =====================================================================

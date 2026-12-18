@@ -1,6 +1,36 @@
 import math
 from shapely.geometry import LineString, Point
 from shapely.ops import unary_union
+# ==========================================
+# 外形・Vカットルール固有の規定値・判定定数
+# ==========================================
+STANDARD_SHEET_SIZES_MM = (
+    (240.0, 191.0),
+    (189.0, 119.0),
+)
+SHEET_SIZE_TOL_MM = 0.2
+CHILD_DIM_STEP_MM = 0.25
+CHILD_DIM_STEP_TOL_MM = 0.005
+
+REF_HOLE_EDGE_OFFSET_MM = 5.0
+REF_HOLE_240_SUB_X_MM = 235.0
+REF_HOLE_240_WIDTH_MIN_MM = 239.8
+REF_HOLE_RADIUS_MM = 2.0
+REF_HOLE_POS_TOL_MM = 0.5
+REF_HOLE_RAD_TOL_MM = 0.2
+
+MIN_WASTE_WIDTH_MM = 8.0
+MIN_WASTE_WIDTH_TOL_MM = 7.95
+
+VCUT_CHAMFER_OUTER_MM = 1.0
+VCUT_CHAMFER_INNER_MM = 0.5
+VCUT_CHAMFER_TOL_MM = 0.05
+VCUT_RELIEF_MIN_MM = 0.5
+
+SHEET_CORNER_CHAMFER_MIN_DIST_MM = 0.8
+MIN_OUTLINE_ANGLE_DEG = 88.0
+MIN_SLIT_WIDTH_MM = 1.0
+MIN_SLIT_WIDTH_TOL_MM = 0.95
 
 def _fmt(name, status, summary, errors=None, error_pts=None, debug_polys=None):
     return {
@@ -23,23 +53,25 @@ def check_dimensions(board):
     w, h = board.width, board.height
     errors = []
 
-    # シート定尺サイズ照合 (240x191 または 189x119)
-    tol = 0.2
-    is_240 = (abs(w - 240) <= tol and abs(h - 191) <= tol) or (abs(w - 191) <= tol and abs(h - 240) <= tol)
-    is_189 = (abs(w - 189) <= tol and abs(h - 119) <= tol) or (abs(w - 119) <= tol and abs(h - 189) <= tol)
+    # シート定尺サイズ照合 (config.STANDARD_SHEET_SIZES_MM)
+    tol = SHEET_SIZE_TOL_MM
+    matched_std = None
+    for sw, sh in STANDARD_SHEET_SIZES_MM:
+        if (abs(w - sw) <= tol and abs(h - sh) <= tol) or (abs(w - sh) <= tol and abs(h - sw) <= tol):
+            matched_std = (sw, sh)
+            break
 
-    if is_240:
-        sheet_msg = f"定尺 240 × 191 mm に一致 (検出: {w:.3f} × {h:.3f} mm)"
-    elif is_189:
-        sheet_msg = f"定尺 189 × 119 mm に一致 (検出: {w:.3f} × {h:.3f} mm)"
+    if matched_std is not None:
+        sheet_msg = f"定尺 {int(matched_std[0])} × {int(matched_std[1])} mm に一致 (検出: {w:.3f} × {h:.3f} mm)"
     else:
+        std_desc = " または ".join(f"{int(sw)}x{int(sh)}" for sw, sh in STANDARD_SHEET_SIZES_MM)
         sheet_msg = f"規定外サイズ (検出: {w:.3f} × {h:.3f} mm)"
-        errors.append("シート外形が規定サイズ (240x191 または 189x119 mm) に一致しません")
+        errors.append(f"シート外形が規定サイズ ({std_desc} mm) に一致しません")
 
-    # 個片寸法の0.25mmステップ判定
-    def is_025(val): 
-        rem = val % 0.25
-        return rem <= 0.005 or (0.25 - rem) <= 0.005
+    # 個片寸法のステップ判定
+    def is_025(val):
+        rem = val % CHILD_DIM_STEP_MM
+        return rem <= CHILD_DIM_STEP_TOL_MM or (CHILD_DIM_STEP_MM - rem) <= CHILD_DIM_STEP_TOL_MM
 
     child_dim_summaries = []
     if board.child_polys:
@@ -67,13 +99,18 @@ def check_ref_holes(board):
     if not board.circles: 
         return _fmt(name, "SKIP", "外形データがありません。")
 
-    tx_main, ty_main = board.min_x + 5.0, board.min_y + 5.0
-    tx_sub = board.min_x + 235.0 if board.width >= 239.8 else board.max_x - 5.0
-    ty_sub = board.min_y + 5.0
+    tx_main = board.min_x + REF_HOLE_EDGE_OFFSET_MM
+    ty_main = board.min_y + REF_HOLE_EDGE_OFFSET_MM
+    tx_sub = (
+        board.min_x + REF_HOLE_240_SUB_X_MM
+        if board.width >= REF_HOLE_240_WIDTH_MIN_MM
+        else board.max_x - REF_HOLE_EDGE_OFFSET_MM
+    )
+    ty_sub = board.min_y + REF_HOLE_EDGE_OFFSET_MM
 
     def find_hole(tx, ty):
         for cx, cy, r in board.circles:
-            if math.hypot(cx - tx, cy - ty) <= 0.5 and abs(r - 2.0) <= 0.2:
+            if math.hypot(cx - tx, cy - ty) <= REF_HOLE_POS_TOL_MM and abs(r - REF_HOLE_RADIUS_MM) <= REF_HOLE_RAD_TOL_MM:
                 return True, r
         return False, 0
 
@@ -96,14 +133,18 @@ def check_asc_vcut_text(board, expected_total):
     if not board.asc_raw_text: 
         return _fmt(name, "SKIP", "ASCデータがありません。")
 
-    vcut_count = 0
-    for line in board.asc_raw_text.splitlines():
-        l_up = line.strip().upper()
-        if 'VCUT' in l_up or 'V-CUT' in l_up:
-            if l_up in ['VCUT', 'V-CUT', 'V CUT', '(VCUT)', '(V-CUT)']: 
-                vcut_count += 1
-            elif len(l_up.split()) <= 3 and 'TEST' not in l_up and 'PIN' not in l_up: 
-                vcut_count += 1
+    parsed = getattr(board, "asc_parsed", None)
+    if parsed is not None and "vcut_text_count" in parsed:
+        vcut_count = int(parsed["vcut_text_count"])
+    else:
+        vcut_count = 0
+        for line in board.asc_raw_text.splitlines():
+            l_up = line.strip().upper()
+            if 'VCUT' in l_up or 'V-CUT' in l_up:
+                if l_up in ['VCUT', 'V-CUT', 'V CUT', '(VCUT)', '(V-CUT)']:
+                    vcut_count += 1
+                elif len(l_up.split()) <= 3 and 'TEST' not in l_up and 'PIN' not in l_up:
+                    vcut_count += 1
 
     if expected_total > 0 and vcut_count < expected_total:
         return _fmt(name, "FAIL", f"ASC内の「Vcut」文字が不足 (検出:{vcut_count}個, 想定:{expected_total}個)", ["Vcutテキスト指示不足"])
@@ -148,8 +189,8 @@ def check_waste_width(board):
     for wp in board.waste_polys:
         px1, py1, px2, py2 = wp.bounds
         thickness = min(px2 - px1, py2 - py1)
-        if thickness < 7.95:
-            errors.append(f"幅 {thickness:.2f} mm の箇所あり (8.0mm未満)")
+        if thickness < MIN_WASTE_WIDTH_TOL_MM:
+            errors.append(f"幅 {thickness:.2f} mm の箇所あり ({MIN_WASTE_WIDTH_MM:.1f}mm未満)")
 
     if errors:
         return _fmt(name, "FAIL", "8.0mm未満の捨て基板が検出されました", list(set(errors)))
@@ -196,9 +237,9 @@ def check_vcut_rules(board):
     for cx, cy in unique_ix:
         pt = Point(cx, cy)
         is_outer = any(ob.distance(pt) < 0.1 for ob in outer_bounds)
-        req_c = 1.0 if is_outer else 0.5
+        req_c = VCUT_CHAMFER_OUTER_MM if is_outer else VCUT_CHAMFER_INNER_MM
 
-        if not any(ch.distance(pt) < 0.1 and min(abs(ch.coords[1][0]-ch.coords[0][0]), abs(ch.coords[1][1]-ch.coords[0][1])) >= req_c - 0.05 for ch in chamfer_lines):
+        if not any(ch.distance(pt) < 0.1 and min(abs(ch.coords[1][0]-ch.coords[0][0]), abs(ch.coords[1][1]-ch.coords[0][1])) >= req_c - VCUT_CHAMFER_TOL_MM for ch in chamfer_lines):
             errors.append(f"{'最外周' if is_outer else '内部'}交点 (X:{cx:.1f}, Y:{cy:.1f}) で C{req_c} 面取り不足")
             error_pts.append((cx, cy))
 
@@ -206,18 +247,18 @@ def check_vcut_rules(board):
         for l in board.outline_lines:
             if abs(l.coords[0][0] - l.coords[1][0]) < 0.05 and math.hypot(l.coords[0][0] - l.coords[1][0], l.coords[0][1] - l.coords[1][1]) > 1.0:
                 lx = (l.coords[0][0] + l.coords[1][0]) / 2.0
-                if 0.05 < abs(lx - vx) < 0.5:
+                if 0.05 < abs(lx - vx) < VCUT_RELIEF_MIN_MM:
                     ly = (l.coords[0][1] + l.coords[1][1]) / 2.0
-                    errors.append(f"縦Vカットから外形線までの逃げが {abs(lx-vx):.2f} mm (0.5mm未満)")
+                    errors.append(f"縦Vカットから外形線までの逃げが {abs(lx-vx):.2f} mm ({VCUT_RELIEF_MIN_MM:.1f}mm未満)")
                     error_pts.append((lx, ly))
 
     for hy in board.h_cuts:
         for l in board.outline_lines:
             if abs(l.coords[0][1] - l.coords[1][1]) < 0.05 and math.hypot(l.coords[0][0] - l.coords[1][0], l.coords[0][1] - l.coords[1][1]) > 1.0:
                 ly = (l.coords[0][1] + l.coords[1][1]) / 2.0
-                if 0.05 < abs(ly - hy) < 0.5:
+                if 0.05 < abs(ly - hy) < VCUT_RELIEF_MIN_MM:
                     lx = (l.coords[0][0] + l.coords[1][0]) / 2.0
-                    errors.append(f"横Vカットから外形線までの逃げが {abs(ly-hy):.2f} mm (0.5mm未満)")
+                    errors.append(f"横Vカットから外形線までの逃げが {abs(ly-hy):.2f} mm ({VCUT_RELIEF_MIN_MM:.1f}mm未満)")
                     error_pts.append((lx, ly))
 
     if errors:
@@ -241,7 +282,7 @@ def check_sheet_corner_chamfer(board):
     errors, error_pts = [], []
 
     for pt in corners:
-        if entire.distance(pt) < 0.8:
+        if entire.distance(pt) < SHEET_CORNER_CHAMFER_MIN_DIST_MM:
             errors.append(f"シート四隅 (X:{pt.x:.1f}, Y:{pt.y:.1f}) の面取りが不足しています (C1.5〜2.0規定)")
             error_pts.append((pt.x, pt.y))
 
@@ -272,8 +313,8 @@ def check_acute_angles(board):
                     val = max(-1.0, min(1.0, dot / (mag1 * mag2)))
                     angle = math.degrees(math.acos(val))
 
-                    # 90度の直角は許容し、直角を下回る鋭角（計算誤差を考慮し88度未満）のみを検出
-                    if angle < 88.0:
+                    # 90度の直角は許容し、直角を下回る鋭角（計算誤差を考慮し規定角度未満）のみを検出
+                    if angle < MIN_OUTLINE_ANGLE_DEG:
                         errors.append(f"外形線に鋭角 ({angle:.1f}度) が存在します (X:{c[i][0]:.2f}, Y:{c[i][1]:.2f})")
                         error_pts.append((c[i][0], c[i][1]))
 
@@ -295,8 +336,8 @@ def check_slit_width(board):
         d1 = math.hypot(rect[0][0] - rect[1][0], rect[0][1] - rect[1][1])
         d2 = math.hypot(rect[1][0] - rect[2][0], rect[1][1] - rect[2][1])
         width = min(d1, d2)
-        if width < 0.95:
-            errors.append(f"スリット幅が {width:.2f} mm です (最小規定: 1.0mm以上)")
+        if width < MIN_SLIT_WIDTH_TOL_MM:
+            errors.append(f"スリット幅が {width:.2f} mm です (最小規定: {MIN_SLIT_WIDTH_MM:.1f}mm以上)")
             error_pts.append((sp.centroid.x, sp.centroid.y))
 
     if errors:

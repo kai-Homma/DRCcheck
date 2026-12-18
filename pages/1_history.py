@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 
+from config import DEFAULT_DATA_STORE_DIR, FACTORIES
 from ui_components import (
     render_top_nav_header,
     format_category_tab_label,
@@ -19,7 +20,7 @@ from assembly import display_assembly_dxf_tab
 
 st.set_page_config(layout="wide", page_title="DRCチェッカー - 履歴", initial_sidebar_state="collapsed")
 
-hm = HistoryManager(base_dir="data_store")
+hm = HistoryManager(base_dir=DEFAULT_DATA_STORE_DIR)
 
 # サイドバー廃止・最上部「検査」「履歴」切替ヘッダーバー表示
 render_top_nav_header(active_page="history", page_subtitle="検査履歴・バージョン管理・社内共有")
@@ -45,7 +46,7 @@ elif url_jid and url_jid != st.session_state.get("_synced_url_jid") and hm.get_j
     st.session_state["_synced_url_jid"] = url_jid
     st.session_state["hist_view_mode"] = "detail"
 
-latest_jobs = hm.list_jobs(limit=1)
+latest_jobs = hm.list_jobs(limit=1, include_review_counts=False)
 has_any_job = len(latest_jobs) > 0
 active_job_id = st.session_state.get("active_job_id")
 if active_job_id and not hm.get_job(active_job_id):
@@ -152,12 +153,12 @@ if st.session_state["hist_view_mode"] == "list":
     with col_f3:
         q_status = st.selectbox("総合判定", ["ALL", "FAIL", "PASS"], key="hist_q_status")
     with col_f4:
-        q_factory = st.selectbox("工場", ["ALL", "秋田", "東莞"], key="hist_q_factory")
+        q_factory = st.selectbox("工場", ["ALL"] + list(FACTORIES), key="hist_q_factory")
     with col_f5:
         st.write("")
         show_all_revs = st.checkbox("全バージョン表示", value=False, key="hist_show_all_revs")
 
-    all_jobs_raw = hm.list_jobs(limit=1000)
+    all_jobs_raw = hm.list_jobs(limit=None)
     board_codes, grouped = group_jobs_by_board(all_jobs_raw)
     ver_count_map = {code: len(jlist) for code, jlist in grouped.items()}
 
