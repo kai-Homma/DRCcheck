@@ -5,6 +5,7 @@ from shapely.affinity import translate, rotate
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 from data_parser import parse_gerber_to_polygons
+from geom_utils import iter_flat_polygons, transform_pads_geom, is_bottom_layer
 
 try:
     from silk_recognizer import extract_gerber_silk_texts
@@ -42,21 +43,6 @@ def _fmt(name, status, summary, errors=None, error_pts=None, debug_polys=None,
         },
         "details_df": details_df
     }
-
-
-def _iter_flat_polygons(geom):
-    """Polygon / MultiPolygon / GeometryCollection のいずれからも安全に単一Polygonリストを展開する"""
-    if geom is None or geom.is_empty:
-        return []
-    gtype = geom.geom_type
-    if gtype == 'Polygon':
-        return [geom] if geom.is_valid and geom.area > 0 else []
-    if hasattr(geom, 'geoms'):
-        out = []
-        for g in geom.geoms:
-            out.extend(_iter_flat_polygons(g))
-        return out
-    return []
 
 
 def _get_cached_silk_poly(board, side):
@@ -437,8 +423,8 @@ def _check_silk_resist_interference(board, layer_name):
     silk_geom = _get_cached_silk_poly(board, layer_name)
     mask_geom = _get_cached_mask_poly(board, layer_name)
 
-    silk_polys = _iter_flat_polygons(silk_geom)
-    mask_polys = _iter_flat_polygons(mask_geom)
+    silk_polys = iter_flat_polygons(silk_geom)
+    mask_polys = iter_flat_polygons(mask_geom)
 
     if not silk_polys or not mask_polys:
         return _fmt(name, "SKIP", f"{layer_name}面のシルクまたはレジストガーバーファイルがアップロードされていないためスキップしました。")
@@ -451,13 +437,13 @@ def _check_silk_resist_interference(board, layer_name):
         for idx in hit_idxs:
             inter = sp.intersection(mask_polys[idx])
             if not inter.is_empty:
-                raw_inter_polys.extend(_iter_flat_polygons(inter))
+                raw_inter_polys.extend(iter_flat_polygons(inter))
 
     if not raw_inter_polys:
         return _fmt(name, "PASS", f"{layer_name}面: シルクのレジスト開口部への干渉（文字・線のかぶり）はありません。")
 
     merged_inter = unary_union(raw_inter_polys)
-    inter_geoms = _iter_flat_polygons(merged_inter)
+    inter_geoms = iter_flat_polygons(merged_inter)
 
     # ガーバーから抽出した文字クラスタの厳密ポリゴンをSTRtree化して照合
     target_layer_code = '26' if layer_name == 'Top' else '29'
@@ -539,13 +525,13 @@ def _check_solid_silk_area(board, req_w, req_h, area_label, rule_num=7):
     candidates = []
     for side in ('Top', 'Bottom'):
         silk_geom = _get_cached_silk_poly(board, side)
-        flat_polys = _iter_flat_polygons(silk_geom)
+        flat_polys = iter_flat_polygons(silk_geom)
         if not flat_polys:
             continue
 
         # 塗りつぶしが複数線分の集合(GeometryCollection)で描かれている場合にも対応するため結合して評価
         merged_silk = unary_union(flat_polys) if silk_geom.geom_type == 'GeometryCollection' else silk_geom
-        for g in _iter_flat_polygons(merged_silk):
+        for g in iter_flat_polygons(merged_silk):
             if g.area < min_area:
                 continue
             rect = g.minimum_rotated_rectangle
@@ -629,6 +615,7 @@ def _get_comp_pad_polygons(comp, decal_defs):
     cx = comp.get('X', 0.0)
     cy = comp.get('Y', 0.0)
     comp_ori = comp.get('Ori', 0.0)
+    is_bottom = is_bottom_layer(comp.get('Layer', 'Top'))
     decal_name = comp.get('Decal', '')
 
     d_info = decal_defs.get(decal_name, {})
@@ -661,15 +648,12 @@ def _get_comp_pad_polygons(comp, decal_defs):
             if abs(pad_ori) > 0.01:
                 p_box = rotate(p_box, pad_ori, origin=(0, 0), use_radians=False)
             p_box = translate(p_box, xoff=tx, yoff=ty)
-            if abs(comp_ori) > 0.01:
-                p_box = rotate(p_box, comp_ori, origin=(0, 0), use_radians=False)
-            p_box = translate(p_box, xoff=cx, yoff=cy)
+            p_box = transform_pads_geom(p_box, is_mirror=is_bottom, ori_deg=comp_ori, ox=cx, oy=cy)
             polys.append(p_box)
     else:
         w, h = (0.5, 1.0) if '1005' in decal_name else (0.3, 0.6)
-        b = box(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
-        if abs(comp_ori) > 0.01:
-            b = rotate(b, comp_ori, origin=(cx, cy), use_radians=False)
+        b = box(-w / 2.0, -h / 2.0, w / 2.0, h / 2.0)
+        b = transform_pads_geom(b, is_mirror=is_bottom, ori_deg=comp_ori, ox=cx, oy=cy)
         polys.append(b)
 
     return polys
@@ -704,7 +688,7 @@ def check_condenser_pair_enclosure(board):
     silk_trees = {}
     silk_flat_map = {}
     for side in ('Top', 'Bottom'):
-        fps = _iter_flat_polygons(_get_cached_silk_poly(board, side))
+        fps = iter_flat_polygons(_get_cached_silk_poly(board, side))
         silk_flat_map[side] = fps
         silk_trees[side] = STRtree(fps) if fps else None
 

@@ -16,22 +16,15 @@ from shapely.geometry import Polygon, Point, MultiPolygon
 from shapely.affinity import translate
 
 from data_parser import parse_gerber_to_polygons
-from history_manager import (
+from geom_utils import geom_to_xy_arrays
+from ui_components import (
     UNIFIED_MAP_HEIGHT,
     UNIFIED_PANE_RATIO,
+    render_plotly_map,
+)
+from history_manager import (
     group_jobs_by_board,
     format_job_rev_label,
-)
-
-
-_COMMON_LEGEND_LAYOUT = dict(
-    orientation="h",
-    yanchor="bottom",
-    y=1.02,
-    xanchor="left",
-    x=0,
-    font=dict(size=11),
-    bgcolor="rgba(0,0,0,0)",
 )
 
 # レイヤー定義: (slot_key, 表示名, 塗りつぶし色, 線色, 既存boardキャッシュ属性名)
@@ -84,40 +77,6 @@ def _clone_upload_file(file_obj):
     if isinstance(data, str):
         data = data.encode("utf-8", errors="ignore")
     return _SafeBytesFile(bytes(data), getattr(file_obj, "name", "layer.gbr"))
-
-
-def _iter_flat_polygons(geom):
-    if geom is None or geom.is_empty:
-        return []
-    if geom.geom_type == "Polygon":
-        return [geom] if geom.is_valid and geom.area > 0 else []
-    if hasattr(geom, "geoms"):
-        out = []
-        for g in geom.geoms:
-            out.extend(_iter_flat_polygons(g))
-        return out
-    return []
-
-
-def _geom_to_xy_arrays(geom, tolerance: float = 0.02):
-    if geom is None or geom.is_empty:
-        return [], []
-    simplified = geom.simplify(tolerance, preserve_topology=False)
-    polys = _iter_flat_polygons(simplified)
-    x_all, y_all = [], []
-    for p in polys:
-        x, y = p.exterior.xy
-        x_all.extend(list(x))
-        x_all.append(None)
-        y_all.extend(list(y))
-        y_all.append(None)
-        for interior in p.interiors:
-            ix, iy = interior.xy
-            x_all.extend(list(ix))
-            x_all.append(None)
-            y_all.extend(list(iy))
-            y_all.append(None)
-    return x_all, y_all
 
 
 def _add_xy_trace(fig, x_all, y_all, fillcolor, line_color, name, showlegend=True):
@@ -287,7 +246,7 @@ def _get_or_build_job_layer_xy(
             pass
 
     poly = _get_layer_polygon_from_file(files_dict.get(sk), sk, ox, oy)
-    x_all, y_all = _geom_to_xy_arrays(poly, tolerance=tolerance)
+    x_all, y_all = geom_to_xy_arrays(poly, tolerance=tolerance)
     xy_cache[mem_key] = (x_all, y_all)
 
     if x_all and y_all:
@@ -399,31 +358,13 @@ def display_gerber_viewer(board, files_snapshot: dict):
                         offset_x=getattr(board, "offset_x", 0.0),
                         offset_y=getattr(board, "offset_y", 0.0),
                     )
-                x_all, y_all = _geom_to_xy_arrays(poly, tolerance=0.02)
+                x_all, y_all = geom_to_xy_arrays(poly, tolerance=0.02)
                 setattr(board, xy_cache_attr, (x_all, y_all))
 
             _add_xy_trace(fig, x_all, y_all, fill_c, line_c, label)
 
         status_slot.empty()
-
-        fig.update_layout(
-            xaxis_title="X (mm)",
-            yaxis_title="Y (mm)",
-            yaxis=dict(scaleanchor="x", scaleratio=1),
-            plot_bgcolor="black",
-            paper_bgcolor="black",
-            font=dict(color="white"),
-            height=UNIFIED_MAP_HEIGHT,
-            margin=dict(l=0, r=0, t=55, b=0),
-            dragmode="pan",
-            legend=_COMMON_LEGEND_LAYOUT,
-        )
-        st.plotly_chart(
-            fig,
-            use_container_width=True,
-            config={"scrollZoom": True, "displaylogo": False},
-            key="gerber_viewer_main_chart",
-        )
+        render_plotly_map(fig, chart_key="gerber_viewer_main_chart")
 
 
 # =========================================================
@@ -584,21 +525,7 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
     _add_xy_trace(fig, bx, by, "rgba(255, 50, 50, 0.45)", "rgba(255, 90, 90, 0.90)", f"Before ({before_board} {before_rev})")
     _add_xy_trace(fig, ax, ay, "rgba(0, 220, 255, 0.45)", "rgba(80, 240, 255, 0.90)", f"After ({cur_board_code} {after_rev})")
 
-    fig.update_layout(
-        xaxis_title="X (mm)",
-        yaxis_title="Y (mm)",
-        yaxis=dict(scaleanchor="x", scaleratio=1),
-        plot_bgcolor="black",
-        paper_bgcolor="black",
-        font=dict(color="white"),
-        height=UNIFIED_MAP_HEIGHT,
-        margin=dict(l=0, r=0, t=55, b=0),
-        dragmode="pan",
-        legend=_COMMON_LEGEND_LAYOUT,
-    )
-    st.plotly_chart(
+    render_plotly_map(
         fig,
-        use_container_width=True,
-        config={"scrollZoom": True, "displaylogo": False},
-        key=f"diff_overlay_chart_{current_job_id}_{before_job_id}_{selected_layer}_{int(show_outline)}",
+        chart_key=f"diff_overlay_chart_{current_job_id}_{before_job_id}_{selected_layer}_{int(show_outline)}",
     )

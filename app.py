@@ -21,17 +21,20 @@ from viewer import (
     display_pattern_results,
 )
 
+from ui_components import (
+    render_top_nav_header,
+    format_category_tab_label,
+)
 from history_manager import (
     HistoryManager,
-    render_top_nav_header,
     capture_plotly_figs,
     snapshot_uploaded_files,
     infer_board_code_from_files,
-    format_category_tab_label,
     increment_revision,
     group_jobs_by_board,
     format_job_rev_label,
 )
+
 st.set_page_config(layout="wide", page_title="DRCチェッカー - 検査", initial_sidebar_state="collapsed")
 
 # 共有URL (?job_id=xxx) がトップページに直接アクセスされた場合は履歴ページへ自動転送
@@ -668,7 +671,6 @@ elif "inspection_cache" in st.session_state:
     cache = st.session_state["inspection_cache"]
     board_data = cache["board_data"]
     res_map = cache["results_by_cat"]
-    stats_info = _compute_overall_stats(res_map)
 
     dynamic_labels = _build_dynamic_tab_labels(res_map)
     (

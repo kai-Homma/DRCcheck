@@ -1,19 +1,21 @@
 import streamlit as st
 import pandas as pd
 
-from history_manager import (
-    HistoryManager,
-    JUDGMENT_LABELS,
-    UNIFIED_MAP_HEIGHT,
-    UNIFIED_PANE_RATIO,
+from ui_components import (
     render_top_nav_header,
     format_category_tab_label,
+    render_plotly_map,
+    infer_fig_side,
+    render_review_panel,
+    render_drc_two_pane,
+)
+from history_manager import (
+    HistoryManager,
     increment_revision,
     group_jobs_by_board,
 )
-
 from gerber_viewer import display_gerber_overlay_diff
-from assembly_dxf import display_assembly_dxf_tab
+from assembly import display_assembly_dxf_tab
 
 st.set_page_config(layout="wide", page_title="DRCチェッカー - 履歴", initial_sidebar_state="collapsed")
 
@@ -84,176 +86,51 @@ with m_c2:
         st.rerun()
 
 
-def _render_saved_fig(fig_obj, chart_key: str) -> None:
-    fig_obj.update_layout(
-        height=UNIFIED_MAP_HEIGHT,
-        margin=dict(l=0, r=0, t=55, b=0),
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="left",
-            x=0,
-            font=dict(size=11),
-            bgcolor="rgba(0,0,0,0)",
-        ),
-    )
-    st.plotly_chart(
-        fig_obj,
-        use_container_width=True,
-        config={"scrollZoom": True, "displaylogo": False},
-        key=chart_key,
-    )
-
-
 def _render_history_review_panel(
     cat_key: str,
     rules_in_cat: list,
     fb_lookup: dict,
     selected_job_id: str,
     panel_suffix: str,
+    side: str = None,
 ) -> None:
-    """右ペインにルール判定・レビュー判定編集（未確認のみ表示・一括保存対応）を表示する"""
-    rev_ver = st.session_state.get("_hist_review_ver", 0)
-    has_any_fail = any(str(r.get("status", "")).upper() == "FAIL" for r in (rules_in_cat or []))
+    """共通レビューパネル（ui_components.render_review_panel）の履歴DB連携ラッパー"""
+    def _get_review(c_key: str, r_name: str, orig_idx: int):
+        fb = fb_lookup.get((c_key, r_name, orig_idx))
+        if not fb:
+            return None
+        return {
+            "judgment": fb.get("judgment", "UNREVIEWED"),
+            "comment": fb.get("comment", ""),
+            "inherited_from": fb.get("inherited_from", ""),
+            "editable": True,
+            "meta": fb["id"],
+        }
 
-    total_err_cnt = 0
-    unreviewed_cnt = 0
-    for rule in (rules_in_cat or []):
-        if str(rule.get("status", "")).upper() != "FAIL":
-            continue
-        r_name = rule.get("name", "")
-        for idx, _ in enumerate(rule.get("errors") or []):
-            total_err_cnt += 1
-            fb = fb_lookup.get((cat_key, r_name, idx))
-            if not fb or fb.get("judgment", "UNREVIEWED") == "UNREVIEWED":
-                unreviewed_cnt += 1
-
-    hdr_sub = f"（未確認: {unreviewed_cnt} / 全{total_err_cnt}件）" if total_err_cnt > 0 else ""
-    st.markdown(
-        f"**ルール判定・レビュー** <span style='font-size:0.8rem; color:#64748B;'>{hdr_sub}</span>",
-        unsafe_allow_html=True,
-    )
-
-    f_c1, f_c2 = st.columns(2)
-    with f_c1:
-        only_fail = st.checkbox(
-            "NGのみ表示",
-            value=has_any_fail,
-            key=f"hist_only_fail_{selected_job_id}_{cat_key}_{panel_suffix}",
-        )
-    with f_c2:
-        only_unreviewed = st.checkbox(
-            "未確認のみ表示",
-            value=False,
-            key=f"hist_only_unrev_{selected_job_id}_{cat_key}_{panel_suffix}",
-        )
-
-    opts = list(JUDGMENT_LABELS.keys())
-    form_key = f"form_hist_rev_{selected_job_id}_{cat_key}_{panel_suffix}_{rev_ver}"
-
-    with st.form(key=form_key, border=False):
-        editable_items = []
-        with st.container(height=UNIFIED_MAP_HEIGHT - 95, border=True):
-            shown_count = 0
-            for rule in (rules_in_cat or []):
-                status = str(rule.get("status", "FAIL")).upper()
-                if (only_fail or only_unreviewed) and status != "FAIL":
-                    continue
-
-                r_name = rule.get("name", "")
-                summary = rule.get("summary", "")
-                errs = rule.get("errors") or []
-
-                if only_unreviewed:
-                    visible_errs = [
-                        (idx, err_text) for idx, err_text in enumerate(errs)
-                        if (fb_lookup.get((cat_key, r_name, idx)) or {}).get("judgment", "UNREVIEWED") == "UNREVIEWED"
-                    ]
-                    if not visible_errs:
-                        continue
-                else:
-                    visible_errs = list(enumerate(errs))
-
-                shown_count += 1
-
-                if status == "PASS":
-                    badge_html = '<span class="drc-badge drc-badge-pass">PASS</span>'
-                elif status == "SKIP":
-                    badge_html = '<span class="drc-badge drc-badge-skip">SKIP</span>'
-                else:
-                    badge_html = f'<span class="drc-badge drc-badge-fail">FAIL ({len(visible_errs)}件)</span>'
-
-                st.markdown(f"{badge_html} **{r_name}**", unsafe_allow_html=True)
-                if summary:
-                    st.caption(summary)
-
-                for idx, err_text in visible_errs:
-                    fb = fb_lookup.get((cat_key, r_name, idx))
-                    inh_str = str((fb or {}).get("inherited_from") or "")
-                    tag_html = ""
-                    if inh_str.startswith("REAPPEARED:"):
-                        src_rev = inh_str.split(":", 1)[1]
-                        tag_html = f" <span style='font-size:0.74rem; color:#D97706; font-weight:600;'>⚠️ {src_rev}で修正済だが再検出</span>"
-                    elif inh_str:
-                        tag_html = f" <span style='font-size:0.74rem; color:#0284C7; font-weight:600;'>🔄 {inh_str}から引継</span>"
-
-                    st.markdown(
-                        f"<div style='font-size:0.83rem; color:#B91C1C; line-height:1.38; margin-top:4px;'>"
-                        f"<b>[{idx+1}]</b> {err_text}{tag_html}</div>",
-                        unsafe_allow_html=True,
-                    )
-                    if fb:
-                        cur_j = fb["judgment"] if fb["judgment"] in opts else "UNREVIEWED"
-                        rc1, rc2 = st.columns([1.15, 1.35])
-                        with rc1:
-                            sel_j = st.selectbox(
-                                "判定",
-                                options=opts,
-                                index=opts.index(cur_j),
-                                format_func=lambda k: JUDGMENT_LABELS[k],
-                                key=f"fb_j_{fb['id']}_{panel_suffix}_{rev_ver}",
-                                label_visibility="collapsed",
-                            )
-                        with rc2:
-                            sel_c = st.text_input(
-                                "コメント",
-                                value=fb["comment"],
-                                placeholder="対策・判定メモ",
-                                key=f"fb_c_{fb['id']}_{panel_suffix}_{rev_ver}",
-                                label_visibility="collapsed",
-                            )
-                        editable_items.append((fb, sel_j, sel_c))
-
-                st.markdown("<hr style='margin:0.45rem 0;'>", unsafe_allow_html=True)
-
-            if shown_count == 0:
-                if only_unreviewed and total_err_cnt > 0:
-                    st.success("✅ 未確認のNG項目はありません（すべて確認済みです）。")
-                elif only_fail or only_unreviewed:
-                    st.success("🟢 このカテゴリにNG項目はありません。")
-                else:
-                    st.info("表示可能なルール結果がありません。")
-
-        submitted = st.form_submit_button(
-            "このタブのレビュー判定をまとめて保存",
-            type="primary",
-            use_container_width=True,
-            disabled=(len(editable_items) == 0),
-        )
-
-    if submitted and editable_items:
+    def _on_submit(changed_items: list):
         rev_user = st.session_state.get("last_operator_name", "")
-        for fb, new_j, new_c in editable_items:
-            changed = (
-                new_j != fb["judgment"]
-                or new_c.strip() != str(fb["comment"] or "").strip()
-            )
-            if changed:
-                hm.update_error_feedback(fb["id"], new_j, reviewer=rev_user, comment=new_c)
-        st.session_state["_hist_review_ver"] = rev_ver + 1
-        st.toast("レビュー判定を保存しました")
-        st.rerun()
+        for item in changed_items:
+            fb_id = item.get("meta")
+            if fb_id is not None:
+                hm.update_error_feedback(
+                    fb_id,
+                    item["judgment"],
+                    reviewer=rev_user,
+                    comment=item["comment"],
+                )
+
+    render_review_panel(
+        cat_key=cat_key,
+        rules_in_cat=rules_in_cat,
+        get_review_fn=_get_review,
+        on_submit_fn=_on_submit,
+        scope_id=selected_job_id,
+        pane_key=panel_suffix,
+        side=side,
+        submit_label="このタブのレビュー判定をまとめて保存",
+        toast_message="レビュー判定を保存しました",
+        ver_state_key="_hist_review_ver",
+    )
 
 
 # =========================================================
@@ -407,26 +284,12 @@ if not structured:
 
 meta = structured.get("job_meta", {})
 summary = structured.get("drc_summary", {})
-geom = structured.get("board_geometry", {})
 cur_board_code = meta.get("board_code", "")
 cur_rev = meta.get("revision", "Rev.1")
 next_rev = increment_revision(cur_rev)
 
-# 同一基板型番のバージョン変遷取得（親ジョブ比較用にも利用）
+# 同一基板型番のバージョン変遷取得
 rev_history = hm.get_revision_history(cur_board_code) if cur_board_code else []
-parent_jid = meta.get("parent_job_id", "")
-prev_job_summary = None
-prev_job_label = "前回"
-if rev_history:
-    rev_map = {rj["job_id"]: rj for rj in rev_history}
-    if parent_jid and parent_jid in rev_map:
-        prev_job_summary = rev_map[parent_jid]
-        prev_job_label = rev_map[parent_jid].get("revision", "前回")
-    else:
-        cur_idx = next((i for i, rj in enumerate(rev_history) if rj["job_id"] == selected_job_id), -1)
-        if cur_idx > 0:
-            prev_job_summary = rev_history[cur_idx - 1]
-            prev_job_label = rev_history[cur_idx - 1].get("revision", "前回")
 
 # アクションバー：基板型番・共有ID・レビュアー名・修正版の再検査・生データ取得・削除
 with st.container(border=True):
@@ -468,6 +331,7 @@ with st.container(border=True):
                 "params": merged_params,
                 "prev_summary": summary,
                 "prev_files": prev_files_mock,
+                "mode": "revision",
             }
             st.session_state.pop("inspection_cache", None)
             st.session_state.pop("saved_job_id", None)
@@ -500,7 +364,6 @@ with st.container(border=True):
                 if hasattr(st, "query_params") and "job_id" in st.query_params:
                     del st.query_params["job_id"]
                 st.rerun()
-
 
 # 同一基板型番のバージョン変遷タイムライン
 if len(rev_history) >= 1:
@@ -580,33 +443,38 @@ for tab_ui, cat_key in zip(sub_tabs, available_cats):
         rules_in_cat = drc_results.get(cat_key, [])
 
         if len(matched_fig_keys) >= 2:
-            side_titles = ["Top面 マップ", "Bottom面 マップ"]
+            fig_sides = [
+                infer_fig_side(saved_figs[fk], idx_f, len(matched_fig_keys))
+                for idx_f, fk in enumerate(matched_fig_keys)
+            ]
             fig_tab_labels = [
-                side_titles[i] if i < len(side_titles) else f"マップ {i + 1}"
-                for i in range(len(matched_fig_keys))
+                f"{sd}面 マップ" if sd else f"マップ {idx_f + 1}"
+                for idx_f, sd in enumerate(fig_sides)
             ]
             fig_tabs = st.tabs(fig_tab_labels)
-            for idx_f, (f_tab, fk) in enumerate(zip(fig_tabs, matched_fig_keys)):
+            for idx_f, (f_tab, fk, fig_side) in enumerate(zip(fig_tabs, matched_fig_keys, fig_sides)):
                 with f_tab:
-                    col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
-                    with col_map:
-                        _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
-                    with col_panel:
-                        _render_history_review_panel(
-                            cat_key, rules_in_cat, fb_lookup, selected_job_id, panel_suffix=f"s{idx_f}"
-                        )
+                    render_drc_two_pane(
+                        lambda f_obj=saved_figs[fk], ck=f"hist_fig_{selected_job_id}_{fk}": render_plotly_map(
+                            f_obj, ck, apply_cad_dark_style=False
+                        ),
+                        lambda c_k=cat_key, r_c=rules_in_cat, sfx=f"s{idx_f}", sd=fig_side: _render_history_review_panel(
+                            c_k, r_c, fb_lookup, selected_job_id, panel_suffix=sfx, side=sd
+                        ),
+                    )
         elif len(matched_fig_keys) == 1:
             fk = matched_fig_keys[0]
-            col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
-            with col_map:
-                _render_saved_fig(saved_figs[fk], f"hist_fig_{selected_job_id}_{fk}")
-            with col_panel:
-                _render_history_review_panel(
-                    cat_key, rules_in_cat, fb_lookup, selected_job_id, panel_suffix="main"
-                )
+            render_drc_two_pane(
+                lambda f_obj=saved_figs[fk], ck=f"hist_fig_{selected_job_id}_{fk}": render_plotly_map(
+                    f_obj, ck, apply_cad_dark_style=False
+                ),
+                lambda c_k=cat_key, r_c=rules_in_cat: _render_history_review_panel(
+                    c_k, r_c, fb_lookup, selected_job_id, panel_suffix="main", side=None
+                ),
+            )
         else:
             _render_history_review_panel(
-                cat_key, rules_in_cat, fb_lookup, selected_job_id, panel_suffix="nofig"
+                cat_key, rules_in_cat, fb_lookup, selected_job_id, panel_suffix="nofig", side=None
             )
 
 with tab_diff:

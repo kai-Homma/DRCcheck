@@ -1,7 +1,8 @@
 """
 history_manager.py
 ==================
-PCB DRC 自動検査ツール用 履歴・バージョン管理・共有・AI学習データ蓄積・共通UIデザインシステムモジュール
+PCB DRC 自動検査ツール用 履歴・バージョン管理・共有・AI学習データ蓄積モジュール
+（※UIデザインシステム・共通ナビゲーション・レビューパネルは ui_components.py へ分離）
 """
 
 import os
@@ -21,200 +22,28 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Any, Tuple
 
+# UIモジュールからの再エクスポート（既存コードとの後方互換性維持・CLI単体実行フォールバック対応）
+try:
+    from ui_components import (
+        JUDGMENT_LABELS,
+        UI_COLORS,
+        UNIFIED_MAP_HEIGHT,
+        UNIFIED_PANE_RATIO,
+        format_category_tab_label,
+        render_unified_kpi_bar,
+        render_top_nav_header,
+        apply_common_sidebar_style_and_nav,
+    )
+except ImportError:
+    JUDGMENT_LABELS: Dict[str, str] = {
+        "UNREVIEWED": "未確認",
+        "MUST_FIX": "要修正 (真のNG)",
+        "FALSE_POSITIVE": "許容 (誤検知・仕様通り)",
+        "WAIVED": "特採 (今回のみ許容)",
+        "FIXED": "修正済",
+    }
+
 JST = timezone(timedelta(hours=9))
-
-JUDGMENT_LABELS: Dict[str, str] = {
-    "UNREVIEWED": "未確認",
-    "MUST_FIX": "要修正 (真のNG)",
-    "FALSE_POSITIVE": "許容 (誤検知・仕様通り)",
-    "WAIVED": "特採 (今回のみ許容)",
-    "FIXED": "修正済",
-}
-
-# =====================================================================
-# 検査・履歴 共通UIデザインシステム（カラートークン・レイアウト定数・共通パーツ）
-# =====================================================================
-UI_COLORS: Dict[str, str] = {
-    "pass": "#16A34A",
-    "pass_bg": "#DCFCE7",
-    "fail": "#DC2626",
-    "fail_bg": "#FEE2E2",
-    "skip": "#64748B",
-    "skip_bg": "#F1F5F9",
-    "accent": "#0052CC",
-    "accent_bg": "#E6F4FF",
-    "border": "#E2E8F0",
-    "surface": "#F8FAFC",
-}
-
-UNIFIED_MAP_HEIGHT: int = 640
-UNIFIED_PANE_RATIO: List[float] = [7.0, 3.0]
-
-
-def format_category_tab_label(base_label: str, rule_results: Optional[List[Dict[str, Any]]]) -> str:
-    """検査カテゴリの結果に応じてタブ名にステータスアイコンとNG件数を自動付与する"""
-    if not rule_results:
-        return base_label
-    fail_rules = [r for r in rule_results if str(r.get("status", "")).upper() == "FAIL"]
-    pass_rules = [r for r in rule_results if str(r.get("status", "")).upper() == "PASS"]
-    if fail_rules:
-        err_items = sum(len(r.get("errors") or []) for r in fail_rules)
-        cnt = err_items if err_items > 0 else len(fail_rules)
-        return f"{base_label} ❌ ({cnt})"
-    if pass_rules:
-        return f"{base_label} ✅"
-    return f"{base_label} ⏭️"
-
-
-def render_unified_kpi_bar(
-    overall_status: str,
-    fail_rules: int,
-    total_err_items: int,
-    pass_rules: int,
-    skip_rules: int,
-    board_width: float = 0.0,
-    board_height: float = 0.0,
-    panels_x: int = 1,
-    panels_y: int = 1,
-    prev_summary: Optional[Dict[str, Any]] = None,
-    prev_label: str = "前回",
-) -> None:
-    """検査画面・履歴画面で共通使用する5列KPIサマリーカードを描画する"""
-    import streamlit as st
-
-    status_disp = "🟢 PASS" if str(overall_status).upper() == "PASS" else "🔴 FAIL"
-    size_disp = (
-        f"{board_width:.1f} × {board_height:.1f} mm"
-        if (board_width > 0 and board_height > 0)
-        else "-"
-    )
-    panel_sub = f"面付け: {panels_x} × {panels_y}" if (panels_x > 1 or panels_y > 1) else "単品（面付けなし）"
-
-    with st.container(border=True):
-        c1, c2, c3, c4, c5 = st.columns([1.15, 1.15, 1.15, 1.15, 1.4])
-        if prev_summary:
-            p_status = prev_summary.get("overall_status", "-")
-            p_fail = int(prev_summary.get("fail_count", 0))
-            p_items = int(prev_summary.get("total_error_items", 0))
-            d_fail = fail_rules - p_fail
-            d_items = total_err_items - p_items
-
-            c1.metric("総合判定", status_disp, delta=f"{prev_label}: {p_status}", delta_color="off")
-            c2.metric(
-                "NGルール数",
-                f"{fail_rules} 件",
-                delta=f"{d_fail:+d} 件 ({prev_label}: {p_fail})",
-                delta_color="inverse",
-            )
-            c3.metric(
-                "NG箇所数 (合計)",
-                f"{total_err_items} 箇所",
-                delta=f"{d_items:+d} 箇所 ({prev_label}: {p_items})",
-                delta_color="inverse",
-            )
-            c4.metric("PASS / SKIP", f"{pass_rules} / {skip_rules} 件")
-            c5.metric("基板サイズ", size_disp, delta=panel_sub, delta_color="off")
-        else:
-            c1.metric("総合判定", status_disp)
-            c2.metric("NGルール数", f"{fail_rules} 件")
-            c3.metric("NG箇所数 (合計)", f"{total_err_items} 箇所")
-            c4.metric("PASS / SKIP", f"{pass_rules} / {skip_rules} 件")
-            c5.metric("基板サイズ", size_disp, delta=panel_sub, delta_color="off")
-
-
-def render_top_nav_header(active_page: str = "inspect", page_subtitle: str = "") -> None:
-    """
-    サイドバーを廃止し、画面最上部に統一デザインCSSと「検査」「履歴」切替ヘッダーバーを描画する。
-    """
-    import streamlit as st
-
-    st.markdown(
-        """
-        <style>
-        /* サイドバーおよび開閉ボタンを完全に非表示 */
-        [data-testid="stSidebar"],
-        [data-testid="collapsedControl"],
-        [data-testid="stSidebarCollapsedControl"] {
-            display: none !important;
-        }
-        /* メインエリア余白の最適化 */
-        .block-container {
-            padding-top: 4.0rem !important;
-            padding-bottom: 2.0rem !important;
-            max-width: 100% !important;
-        }
-        /* アップロード枠のコンパクト化 */
-        [data-testid="stFileUploader"] section {
-            padding: 0.65rem 0.85rem !important;
-        }
-        /* KPIメトリクスカードの視認性統一 */
-        [data-testid="stMetricValue"] {
-            font-size: 1.35rem !important;
-            font-weight: 700 !important;
-        }
-        [data-testid="stMetricLabel"] p {
-            font-size: 0.82rem !important;
-            font-weight: 600 !important;
-        }
-        /* タブ見出しの視認性向上 */
-        button[data-baseweb="tab"] p {
-            font-weight: 600 !important;
-            font-size: 0.92rem !important;
-        }
-        /* ピル型ステータスバッジ */
-        .drc-badge {
-            display: inline-block;
-            padding: 2px 8px;
-            border-radius: 999px;
-            font-size: 0.76rem;
-            font-weight: 700;
-            line-height: 1.4;
-            vertical-align: middle;
-        }
-        .drc-badge-pass { background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
-        .drc-badge-fail { background: #FEE2E2; color: #991B1B; border: 1px solid #FCA5A5; }
-        .drc-badge-skip { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    h1, h2, h3 = st.columns([4.2, 0.9, 0.9])
-    with h1:
-        sub_html = (
-            f"<span style='font-size:0.9rem; font-weight:500; color:#64748B; margin-left:0.6rem;'>{page_subtitle}</span>"
-            if page_subtitle else ""
-        )
-        st.markdown(
-            f"<div style='font-size:1.55rem; font-weight:800; line-height:1.3; padding-top:0.15rem;'>"
-            f"基板 DRC システム{sub_html}</div>",
-            unsafe_allow_html=True,
-        )
-    with h2:
-        if st.button(
-            "検査",
-            type="primary" if active_page == "inspect" else "secondary",
-            use_container_width=True,
-            key=f"_top_nav_inspect_{active_page}",
-        ):
-            if active_page != "inspect" and hasattr(st, "switch_page"):
-                st.switch_page("app.py")
-    with h3:
-        if st.button(
-            "履歴",
-            type="primary" if active_page == "history" else "secondary",
-            use_container_width=True,
-            key=f"_top_nav_history_{active_page}",
-        ):
-            if active_page != "history" and hasattr(st, "switch_page"):
-                st.switch_page("pages/1_history.py")
-
-    st.markdown("<hr style='margin:0.4rem 0 0.75rem 0;'>", unsafe_allow_html=True)
-
-
-def apply_common_sidebar_style_and_nav(active_page: str = "inspect") -> None:
-    """後方互換用ラッパー（上部ナビゲーションバーを描画）"""
-    render_top_nav_header(active_page=active_page)
 
 
 class StoredUploadFile(io.BytesIO):
@@ -284,7 +113,7 @@ def capture_plotly_figs(fig_store: Dict[str, Any], tab_key: str):
 
 
 # =====================================================================
-# JSON シリアライズ補助
+# JSON シリアライズ・ファイル操作・引き継ぎ・グルーピング補助
 # =====================================================================
 def _to_json_safe(obj: Any) -> Any:
     if obj is None or isinstance(obj, (bool, int, float, str)):
@@ -455,6 +284,7 @@ def _hash_file_map(file_map: Optional[Dict[str, Any]]) -> Dict[str, str]:
             out[slot] = hashlib.sha256(info[1]).hexdigest()
     return out
 
+
 def group_jobs_by_board(
     jobs: List[Dict[str, Any]], exclude_job_id: str = ""
 ) -> Tuple[List[str], Dict[str, List[Dict[str, Any]]]]:
@@ -488,6 +318,7 @@ def format_job_rev_label(job: Dict[str, Any]) -> str:
     oper = str(job.get("operator") or "-")
     st_tag = "🟢PASS" if job.get("overall_status") == "PASS" else f"🔴NG:{job.get('fail_count', 0)}"
     return f"{rev} ({dt} / {oper} / {st_tag})"
+
 
 # =====================================================================
 # メインクラス: HistoryManager
@@ -546,18 +377,19 @@ class HistoryManager:
                 CREATE INDEX IF NOT EXISTS idx_jobs_board_code ON jobs(board_code, created_at ASC);
 
                 CREATE TABLE IF NOT EXISTS error_feedback (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id      TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
-                    category    TEXT NOT NULL,
-                    rule_name   TEXT NOT NULL,
-                    error_index INTEGER NOT NULL,
-                    error_text  TEXT NOT NULL,
-                    error_x     REAL,
-                    error_y     REAL,
-                    judgment    TEXT NOT NULL DEFAULT 'UNREVIEWED',
-                    reviewer    TEXT NOT NULL DEFAULT '',
-                    comment     TEXT NOT NULL DEFAULT '',
-                    updated_at  TEXT NOT NULL,
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id         TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    category       TEXT NOT NULL,
+                    rule_name      TEXT NOT NULL,
+                    error_index    INTEGER NOT NULL,
+                    error_text     TEXT NOT NULL,
+                    error_x        REAL,
+                    error_y        REAL,
+                    judgment       TEXT NOT NULL DEFAULT 'UNREVIEWED',
+                    reviewer       TEXT NOT NULL DEFAULT '',
+                    comment        TEXT NOT NULL DEFAULT '',
+                    inherited_from TEXT NOT NULL DEFAULT '',
+                    updated_at     TEXT NOT NULL,
                     UNIQUE(job_id, category, rule_name, error_index)
                 );
 

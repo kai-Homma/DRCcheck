@@ -1,10 +1,11 @@
 import math
 import shapely
 from shapely.geometry import box, Point, Polygon, LineString
-from shapely.affinity import translate, rotate, scale
+from shapely.affinity import translate, rotate
 from shapely.ops import unary_union, linemerge
 from shapely.strtree import STRtree
 from data_parser import parse_gerber_to_polygons
+from geom_utils import iter_flat_polygons, transform_pads_geom, effective_pads_angle
 
 
 def _get_cached_pattern_poly(board, side):
@@ -92,16 +93,16 @@ def _extract_pads_for_pattern(board, layer_name):
 
                 p_box = translate(p_box, xoff=tx, yoff=ty)
 
-                if abs(comp_ori) > 0.01:
-                    p_box = rotate(p_box, comp_ori, origin=(0, 0), use_radians=False)
+                # PADS仕様: 部品角度で回転(Rotate) -> 裏面のみX軸反転(MirrorX) -> 平行移動(Translate)
+                p_box = transform_pads_geom(
+                    p_box,
+                    is_mirror=(not is_top_comp),
+                    ori_deg=comp_ori,
+                    ox=cx,
+                    oy=cy,
+                )
 
-                # 裏面配置部品(MIRROR='M')は、回転後にX軸反転して物理座標に揃える
-                if not is_top_comp:
-                    p_box = scale(p_box, xfact=-1.0, yfact=1.0, origin=(0, 0))
-
-                p_box = translate(p_box, xoff=cx, yoff=cy)
-
-                abs_ori = (pad_ori + comp_ori) % 360.0 if is_top_comp else (-(pad_ori + comp_ori)) % 360.0
+                abs_ori = effective_pads_angle(pad_ori + comp_ori, is_mirror=(not is_top_comp))
                 pads.append({
                     'ref': ref, 'pin': pin_num, 'poly': p_box,
                     'cx': p_box.centroid.x, 'cy': p_box.centroid.y,
@@ -201,11 +202,7 @@ def _check_pattern_traces(board, layer_name):
             errors_td, error_pts_td, None,
         )
 
-    chunks = []
-    if pt_poly.geom_type == 'Polygon':
-        chunks = [pt_poly]
-    elif hasattr(pt_poly, 'geoms'):
-        chunks = list(pt_poly.geoms)
+    chunks = iter_flat_polygons(pt_poly)
 
     tree = STRtree(chunks)
     two_pin_traces = {}  # 1005より大きい2パッド部品の左右接続本数比較用
@@ -395,22 +392,6 @@ def _check_outline_and_vcut_clearance(board, layer_name):
     vcut_union = unary_union(vcut_lines) if vcut_lines else Polygon()
     vcut_forbidden = vcut_union.buffer(0.95) if not vcut_union.is_empty else Polygon()
 
-    def _extract_polygons(geom):
-        polys = []
-        if geom.is_empty:
-            return polys
-        if geom.geom_type == 'Polygon':
-            polys.append(geom)
-        elif geom.geom_type == 'MultiPolygon':
-            polys.extend(geom.geoms)
-        elif geom.geom_type == 'GeometryCollection':
-            for g in geom.geoms:
-                if g.geom_type == 'Polygon':
-                    polys.append(g)
-                elif g.geom_type == 'MultiPolygon':
-                    polys.extend(g.geoms)
-        return polys
-
     for idx, child in enumerate(board.child_polys):
         child_vcut_forbidden = child.intersection(vcut_forbidden)
 
@@ -423,21 +404,19 @@ def _check_outline_and_vcut_clearance(board, layer_name):
 
         if not child_vcut_forbidden.is_empty:
             v_inter = pt_poly.intersection(child_vcut_forbidden)
-            has_error = False
-            for g in _extract_polygons(v_inter):
-                if g.area > 0.01:
-                    has_error = True
-                    debug_polys.append(g)
-            if has_error:
+            v_hits = iter_flat_polygons(v_inter, min_area=0.01)
+            if v_hits:
+                debug_polys.extend(v_hits)
                 errors.append(f"【{layer_name}面】子基板{idx+1}: Vカット分割ラインから1.0mm以内にパターンが侵入している箇所があります。")
 
         if not outline_forbidden.is_empty:
             o_inter = pt_poly.intersection(outline_forbidden)
-            has_error = False
-            for g in _extract_polygons(o_inter):
-                if g.area > 0.01:
-                    has_error = True
-                    debug_polys.append(g)
+            o_hits = iter_flat_polygons(o_inter, min_area=0.01)
+            if o_hits:
+                debug_polys.extend(o_hits)
+                has_error = True
+            else:
+                has_error = False
             if has_error:
                 errors.append(f"【{layer_name}面】子基板{idx+1}: 基板外形から0.5mm以内にパターンが侵入している箇所があります。")
 
@@ -466,12 +445,7 @@ def _check_waste_pattern(board, layer_name):
                 error_pts.append((cx, cy))
                 debug_polys.append(waste)
 
-            poly_count = 0
-            if pt_in_waste.geom_type == 'Polygon' and not pt_in_waste.is_empty:
-                poly_count = 1
-            elif pt_in_waste.geom_type in ('MultiPolygon', 'GeometryCollection'):
-                valid_geoms = [g for g in pt_in_waste.geoms if g.geom_type == 'Polygon' and g.area > 0.1]
-                poly_count = len(valid_geoms)
+            poly_count = len(iter_flat_polygons(pt_in_waste, min_area=0.1))
 
             if poly_count < 2 and ratio >= 0.05:
                 errors.append(f"【{layer_name}面】捨て基板{idx+1}: ベタパターンが複数に分割されていません(現在 {poly_count} 領域) [X={cx:.2f}, Y={cy:.2f}]")
@@ -490,7 +464,7 @@ def _check_acute_angles(board, layer_name):
         return errors, error_pts, Polygon()
 
     clean_poly = pt_poly.buffer(0).simplify(0.01)
-    geoms = clean_poly.geoms if hasattr(clean_poly, 'geoms') else [clean_poly]
+    geoms = iter_flat_polygons(clean_poly)
 
     def process_ring(ring):
         coords = list(ring.coords)
@@ -546,17 +520,8 @@ def _fmt(name, status, summary, err_t=None, pts_t=None, dp_t=None, err_b=None, p
     err_b = err_b or []
     pts_b = pts_b or []
 
-    def _to_list(geom):
-        if not geom or geom.is_empty:
-            return []
-        if geom.geom_type == 'Polygon':
-            return [geom]
-        elif hasattr(geom, 'geoms'):
-            return list(geom.geoms)
-        return []
-
-    list_dp_t = _to_list(dp_t)
-    list_dp_b = _to_list(dp_b)
+    list_dp_t = iter_flat_polygons(dp_t)
+    list_dp_b = iter_flat_polygons(dp_b)
 
     return {
         "name": name,

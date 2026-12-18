@@ -3,8 +3,9 @@ import shlex
 import itertools
 import pandas as pd
 from shapely.geometry import Polygon, Point, LineString, box
-from shapely.affinity import rotate, translate, scale
+from shapely.affinity import rotate, translate
 from shapely.ops import unary_union
+from geom_utils import transform_pads_geom
 
 # マウンタ実装対象外の特殊ランド・マーク類（SMD実装面の判定から除外）
 NON_MOUNT_CATEGORIES = ('RCGMARK', 'TEST-VCUT', 'PG', 'TEST', 'WIRERND')
@@ -360,11 +361,14 @@ def _build_placement_context(board):
 
                 if d_name and d_name in decals_bboxes:
                     poly = decals_bboxes[d_name]
-                    # 裏面配置(MIRROR='M')はデカール原点(0,0)基準でX軸反転してから回転
-                    if not is_top:
-                        poly = scale(poly, xfact=-1.0, yfact=1.0, origin=(0, 0))
-                    poly_r = rotate(poly, ori, origin=(0, 0), use_radians=False)
-                    poly_placed = translate(poly_r, xoff=px, yoff=py)
+                    # PADS仕様: 部品角度で回転(Rotate) -> 裏面のみX軸反転(MirrorX) -> 平行移動(Translate)
+                    poly_placed = transform_pads_geom(
+                        poly,
+                        is_mirror=(not is_top),
+                        ori_deg=ori,
+                        ox=px,
+                        oy=py,
+                    )
                     is_smd = (d_name in smd_decals)
                     p_data = {'poly': poly_placed, 'category': category, 'decal': d_name, 'is_smd': is_smd, 'x': px, 'y': py, 'ori': ori}
                     if is_top:

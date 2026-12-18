@@ -4,6 +4,7 @@ from shapely.affinity import translate, rotate, scale
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 from data_parser import parse_gerber_to_polygons
+from geom_utils import iter_flat_polygons, transform_pads_geom
 
 
 def _fmt(name, status, summary, err_t=None, pts_t=None, dp_t=None, err_b=None, pts_b=None, dp_b=None):
@@ -46,20 +47,6 @@ def _fmt(name, status, summary, err_t=None, pts_t=None, dp_t=None, err_b=None, p
     }
 
 
-def _iter_flat_polygons(geom):
-    """Polygon / MultiPolygon / GeometryCollection から安全に単一Polygonリストを展開"""
-    if geom is None or geom.is_empty:
-        return []
-    if geom.geom_type == 'Polygon':
-        return [geom] if geom.is_valid and geom.area > 0 else []
-    if hasattr(geom, 'geoms'):
-        out = []
-        for g in geom.geoms:
-            out.extend(_iter_flat_polygons(g))
-        return out
-    return []
-
-
 def _get_cached_mm_polys(board, side):
     attr_pads = f"_cached_mm_pads_{side.lower()}"
     attr_frame = f"_cached_mm_frame_{side.lower()}"
@@ -88,7 +75,7 @@ def _get_cached_mm_polys(board, side):
     else:
         raw_poly = translate(raw_poly_no_offset, xoff=board.offset_x, yoff=board.offset_y)
 
-    geoms = _iter_flat_polygons(raw_poly)
+    geoms = iter_flat_polygons(raw_poly)
     pads, frames = [], []
     board_w, board_h = getattr(board, 'width', 0), getattr(board, 'height', 0)
 
@@ -141,14 +128,7 @@ def _build_pad_search_box(tx, ty, plen, pwid, pad_ori, comp_ori, cx, cy, is_bott
     if abs(pad_ori) > 0.01:
         p_box = rotate(p_box, pad_ori, origin=(0, 0), use_radians=False)
     p_box = translate(p_box, xoff=tx, yoff=ty)
-
-    if abs(comp_ori) > 0.01:
-        p_box = rotate(p_box, comp_ori, origin=(0, 0), use_radians=False)
-
-    if is_bottom:
-        p_box = scale(p_box, xfact=-1.0, yfact=1.0, origin=(0, 0))
-
-    return translate(p_box, xoff=cx, yoff=cy)
+    return transform_pads_geom(p_box, is_mirror=is_bottom, ori_deg=comp_ori, ox=cx, oy=cy)
 
 
 def _match_resist_openings(search_box, resist_geoms, resist_tree, allow_multi=False):
@@ -208,7 +188,7 @@ def _extract_smd_pads_for_layer(board, layer_name):
 
     decal_defs = getattr(board, 'decal_pad_defs', {})
     resist_poly = _get_cached_mask_poly(board, layer_name)
-    resist_geoms = _iter_flat_polygons(resist_poly)
+    resist_geoms = iter_flat_polygons(resist_poly)
     resist_tree = STRtree(resist_geoms) if resist_geoms else None
 
     is_bottom = (layer_name == 'Bottom')
@@ -311,7 +291,7 @@ def _check_metal_mask_opening_for_layer(board, layer_name):
     if mm_poly.is_empty:
         return [f"【{layer_name}面】メタルマスクに有効な開口がありません"], [], [], "No_Opening"
 
-    mm_geoms = _iter_flat_polygons(mm_poly)
+    mm_geoms = iter_flat_polygons(mm_poly)
     mm_tree = STRtree(mm_geoms) if mm_geoms else None
 
     errors, error_pts, debug_polys = [], [], []
@@ -342,7 +322,7 @@ def _check_metal_mask_shape_by_factory_for_layer(board, layer_name):
     if mm_poly.is_empty:
         return [], [], None, "No_Opening"
 
-    mm_geoms = _iter_flat_polygons(mm_poly)
+    mm_geoms = iter_flat_polygons(mm_poly)
     mm_tree = STRtree(mm_geoms) if mm_geoms else None
 
     errors, error_pts, debug_polys, total = [], [], [], 0
@@ -400,7 +380,7 @@ def _check_mask_clearance_for_layer(board, layer_name):
     if mm_poly.is_empty:
         return [], [], None, "No_Gerber"
 
-    geoms = _iter_flat_polygons(mm_poly)
+    geoms = iter_flat_polygons(mm_poly)
     if len(geoms) < 2:
         return [], [], None, "Not_Enough_Openings"
 

@@ -6,43 +6,23 @@ from shapely.geometry import Polygon, MultiPolygon, Point, box
 from shapely.affinity import translate, rotate
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
+
 from data_parser import parse_gerber_to_polygons
-from history_manager import (
-    UNIFIED_MAP_HEIGHT,
-    UNIFIED_PANE_RATIO,
-    UI_COLORS,
-    JUDGMENT_LABELS,
+from geom_utils import (
+    iter_flat_polygons,
+    geom_to_xy_arrays,
+    geoms_to_xy_arrays,
+)
+from ui_components import (
+    render_plotly_map,
+    render_review_panel,
+    render_drc_two_pane,
 )
 
 try:
     from silk_recognizer import extract_gerber_silk_texts
 except ImportError:
     from rules.silk_recognizer import extract_gerber_silk_texts
-
-
-_COMMON_LEGEND_LAYOUT = dict(
-    orientation="h",
-    yanchor="bottom",
-    y=1.02,
-    xanchor="left",
-    x=0,
-    font=dict(size=11),
-    bgcolor="rgba(0,0,0,0)",
-)
-
-
-def _iter_flat_polygons(geom):
-    """Polygon / MultiPolygon / GeometryCollection から安全に単一Polygonリストを展開"""
-    if geom is None or geom.is_empty:
-        return []
-    if geom.geom_type == 'Polygon':
-        return [geom] if geom.is_valid and geom.area > 0 else []
-    if hasattr(geom, 'geoms'):
-        out = []
-        for g in geom.geoms:
-            out.extend(_iter_flat_polygons(g))
-        return out
-    return []
 
 
 def _get_or_build_gerber_silk_texts(board):
@@ -70,180 +50,49 @@ def _get_or_build_gerber_silk_texts(board):
     return texts
 
 
-def _extract_rule_error_entries(rule: dict, side: str = None):
-    """
-    ルール辞書から (元インデックス, エラー文言) のリストを抽出する。
-    元インデックスを保持することで、DB保存時の error_index と完全に一致させる。
-    """
-    all_errs = rule.get("errors") or []
-    if side:
-        side_prefix = f"【{side}面】"
-        other_prefix = "【Bottom面】" if side == "Top" else "【Top面】"
-        return [(idx, e) for idx, e in enumerate(all_errs) if side_prefix in e or other_prefix not in e]
-    return list(enumerate(all_errs))
-
-
 def _render_rule_navigator_panel(results_list, pane_key: str, cat_key: str = "", side: str = None):
     """
-    右ペインにルール判定・レビュー入力（NGのみ表示 / 未確認のみ表示 / st.form一括反映）を描画する。
+    共通レビューパネル（ui_components.render_review_panel）の検査画面下書き連携ラッパー。
     """
     if "draft_reviews" not in st.session_state:
         st.session_state["draft_reviews"] = {}
     draft_reviews = st.session_state["draft_reviews"]
     run_id = st.session_state.get("insp_run_id", "cur")
-    rev_ver = st.session_state.get("_insp_review_ver", 0)
 
-    has_any_fail = any(str(r.get("status", "")).upper() == "FAIL" for r in (results_list or []))
+    def _get_review(c_key: str, r_name: str, orig_idx: int):
+        cur_fb = draft_reviews.get((c_key, r_name, orig_idx), {})
+        return {
+            "judgment": cur_fb.get("judgment", "UNREVIEWED"),
+            "comment": cur_fb.get("comment", ""),
+            "inherited_from": cur_fb.get("inherited_from", ""),
+            "reappeared_after_fix": bool(cur_fb.get("reappeared_after_fix", False)),
+            "editable": True,
+        }
 
-    total_err_cnt = 0
-    unreviewed_cnt = 0
-    for r in (results_list or []):
-        if str(r.get("status", "")).upper() != "FAIL":
-            continue
-        r_name = r.get("name", "")
-        for orig_idx, _ in _extract_rule_error_entries(r, side=side):
-            total_err_cnt += 1
-            cur_info = draft_reviews.get((cat_key, r_name, orig_idx), {})
-            if cur_info.get("judgment", "UNREVIEWED") == "UNREVIEWED":
-                unreviewed_cnt += 1
-
-    hdr_sub = f"（未確認: {unreviewed_cnt} / 全{total_err_cnt}件）" if total_err_cnt > 0 else ""
-    st.markdown(
-        f"**ルール判定・レビュー** <span style='font-size:0.8rem; color:#64748B;'>{hdr_sub}</span>",
-        unsafe_allow_html=True,
-    )
-
-    f_c1, f_c2 = st.columns(2)
-    with f_c1:
-        only_fail = st.checkbox(
-            "NGのみ表示",
-            value=has_any_fail,
-            key=f"chk_only_fail_{run_id}_{pane_key}",
-        )
-    with f_c2:
-        only_unreviewed = st.checkbox(
-            "未確認のみ表示",
-            value=False,
-            key=f"chk_only_unrev_{run_id}_{pane_key}",
-        )
-
-    opts = list(JUDGMENT_LABELS.keys())
-    form_key = f"form_insp_rev_{run_id}_{pane_key}_{rev_ver}"
-
-    with st.form(key=form_key, border=False):
-        editable_items = []
-        with st.container(height=UNIFIED_MAP_HEIGHT - 95, border=True):
-            shown_count = 0
-            for r_idx, r in enumerate(results_list or []):
-                status = str(r.get("status", "FAIL")).upper()
-                if (only_fail or only_unreviewed) and status != "FAIL":
-                    continue
-
-                r_name = r.get("name", "")
-                summary = r.get("summary", "")
-                entries = _extract_rule_error_entries(r, side=side)
-
-                if only_unreviewed:
-                    visible_entries = [
-                        (orig_idx, msg) for orig_idx, msg in entries
-                        if draft_reviews.get((cat_key, r_name, orig_idx), {}).get("judgment", "UNREVIEWED") == "UNREVIEWED"
-                    ]
-                    if not visible_entries:
-                        continue
-                else:
-                    visible_entries = entries
-
-                shown_count += 1
-
-                if status == "PASS":
-                    badge_html = '<span class="drc-badge drc-badge-pass">PASS</span>'
-                elif status == "SKIP":
-                    badge_html = '<span class="drc-badge drc-badge-skip">SKIP</span>'
-                else:
-                    badge_html = f'<span class="drc-badge drc-badge-fail">FAIL ({len(visible_entries)}件)</span>'
-
-                st.markdown(f"{badge_html} **{r_name}**", unsafe_allow_html=True)
-                if summary:
-                    st.caption(summary)
-
-                if status == "FAIL" and visible_entries:
-                    for orig_idx, msg in visible_entries:
-                        clean_msg = msg.replace("【Top面】", "").replace("【Bottom面】", "").strip()
-                        draft_key = (cat_key, r_name, orig_idx)
-                        cur_fb = draft_reviews.get(draft_key, {})
-                        cur_j = cur_fb.get("judgment", "UNREVIEWED")
-                        if cur_j not in opts:
-                            cur_j = "UNREVIEWED"
-                        cur_c = str(cur_fb.get("comment") or "")
-                        inh_from = str(cur_fb.get("inherited_from") or "")
-                        reappeared = bool(cur_fb.get("reappeared_after_fix", False))
-
-                        tag_html = ""
-                        if reappeared and inh_from:
-                            tag_html = f" <span style='font-size:0.74rem; color:#D97706; font-weight:600;'>⚠️ {inh_from}で修正済だが再検出</span>"
-                        elif inh_from:
-                            tag_html = f" <span style='font-size:0.74rem; color:#0284C7; font-weight:600;'>🔄 {inh_from}から引継</span>"
-
-                        st.markdown(
-                            f"<div style='font-size:0.83rem; color:#B91C1C; line-height:1.38; margin-top:4px;'>"
-                            f"<b>[{orig_idx+1}]</b> {clean_msg}{tag_html}</div>",
-                            unsafe_allow_html=True,
-                        )
-                        rc1, rc2 = st.columns([1.15, 1.35])
-                        with rc1:
-                            sel_j = st.selectbox(
-                                "判定",
-                                options=opts,
-                                index=opts.index(cur_j),
-                                format_func=lambda k: JUDGMENT_LABELS[k],
-                                key=f"insp_j_{run_id}_{pane_key}_{r_idx}_{orig_idx}_{rev_ver}",
-                                label_visibility="collapsed",
-                            )
-                        with rc2:
-                            sel_c = st.text_input(
-                                "コメント",
-                                value=cur_c,
-                                placeholder="対策・判定メモ",
-                                key=f"insp_c_{run_id}_{pane_key}_{r_idx}_{orig_idx}_{rev_ver}",
-                                label_visibility="collapsed",
-                            )
-                        editable_items.append((draft_key, cur_fb, sel_j, sel_c))
-
-                st.markdown("<hr style='margin:0.45rem 0;'>", unsafe_allow_html=True)
-
-            if shown_count == 0:
-                if only_unreviewed and total_err_cnt > 0:
-                    st.success("✅ 未確認のNG項目はありません（すべて確認済みです）。")
-                elif only_fail or only_unreviewed:
-                    st.success("🟢 このカテゴリにNG項目はありません。")
-                else:
-                    st.info("表示可能なルール結果がありません。")
-
-        submitted = st.form_submit_button(
-            "このタブのレビュー判定を反映",
-            type="primary",
-            use_container_width=True,
-            disabled=(len(editable_items) == 0),
-        )
-
-    if submitted and editable_items:
+    def _on_submit(changed_items: list):
         rev_user = st.session_state.get("last_operator_name", "")
-        for draft_key, prev_fb, new_j, new_c in editable_items:
-            changed = (
-                new_j != prev_fb.get("judgment", "UNREVIEWED")
-                or new_c.strip() != str(prev_fb.get("comment") or "").strip()
-            )
-            if changed:
-                draft_reviews[draft_key] = {
-                    "judgment": new_j,
-                    "comment": new_c.strip(),
-                    "reviewer": rev_user,
-                    "inherited_from": "",
-                    "reappeared_after_fix": False,
-                }
-        st.session_state["_insp_review_ver"] = rev_ver + 1
-        st.toast("レビュー判定を反映しました（「結果確認・保存」タブでDBへ保存されます）")
-        st.rerun()
+        for item in changed_items:
+            draft_key = (item["cat_key"], item["rule_name"], item["error_index"])
+            draft_reviews[draft_key] = {
+                "judgment": item["judgment"],
+                "comment": item["comment"],
+                "reviewer": rev_user,
+                "inherited_from": "",
+                "reappeared_after_fix": False,
+            }
+
+    render_review_panel(
+        cat_key=cat_key,
+        rules_in_cat=results_list,
+        get_review_fn=_get_review,
+        on_submit_fn=_on_submit,
+        scope_id=run_id,
+        pane_key=pane_key,
+        side=side,
+        submit_label="このタブのレビュー判定を反映",
+        toast_message="レビュー判定を反映しました（「結果確認・保存」タブでDBへ保存されます）",
+        ver_state_key="_insp_review_ver",
+    )
 
 
 def display_extracted_data(board_data):
@@ -334,22 +183,7 @@ def display_extracted_data(board_data):
 
 
 def add_poly_trace(fig, poly, fillcolor, name, line_color, showlegend=True):
-    if not poly or poly.is_empty:
-        return
-
-    simplified_poly = poly.simplify(0.01, preserve_topology=False)
-    polys = _iter_flat_polygons(simplified_poly)
-
-    x_all, y_all = [], []
-    for p in polys:
-        x, y = p.exterior.xy
-        x_all.extend(list(x) + [None])
-        y_all.extend(list(y) + [None])
-        for interior in p.interiors:
-            x, y = interior.xy
-            x_all.extend(list(x) + [None])
-            y_all.extend(list(y) + [None])
-
+    x_all, y_all = geom_to_xy_arrays(poly, tolerance=0.01)
     if x_all and y_all:
         fig.add_trace(go.Scatter(
             x=x_all, y=y_all, fill='toself', fillcolor=fillcolor,
@@ -359,22 +193,7 @@ def add_poly_trace(fig, poly, fillcolor, name, line_color, showlegend=True):
 
 
 def add_multi_poly_trace(fig, polys, fillcolor, name, line_color, showlegend=True):
-    x_all, y_all = [], []
-    for poly in polys:
-        if not poly or poly.is_empty:
-            continue
-
-        simplified_poly = poly.simplify(0.01, preserve_topology=False)
-        sub_polys = _iter_flat_polygons(simplified_poly)
-        for p in sub_polys:
-            x, y = p.exterior.xy
-            x_all.extend(list(x) + [None])
-            y_all.extend(list(y) + [None])
-            for interior in p.interiors:
-                x, y = interior.xy
-                x_all.extend(list(x) + [None])
-                y_all.extend(list(y) + [None])
-
+    x_all, y_all = geoms_to_xy_arrays(polys, tolerance=0.01)
     if x_all and y_all:
         fig.add_trace(go.Scatter(
             x=x_all, y=y_all, fill='toself', fillcolor=fillcolor,
@@ -389,9 +208,8 @@ def display_outline_results(results_list, board):
         return
 
     pane_key = "outline_main"
-    col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
 
-    with col_map:
+    def _render_map():
         fig = go.Figure()
         x_lines, y_lines = [], []
         for line in board.outline_lines:
@@ -423,24 +241,12 @@ def display_outline_results(results_list, board):
                 ))
                 color_idx += 1
 
-        fig.update_layout(
-            xaxis_title="X (mm)", yaxis_title="Y (mm)",
-            yaxis=dict(scaleanchor="x", scaleratio=1),
-            plot_bgcolor='black', paper_bgcolor='black',
-            font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
-            margin=dict(l=0, r=0, t=55, b=0),
-            dragmode='pan',
-            legend=_COMMON_LEGEND_LAYOUT
-        )
-        st.plotly_chart(
-            fig,
-            use_container_width=True,
-            config={'scrollZoom': True, 'displaylogo': False},
-            key=f"chart_{pane_key}",
-        )
+        render_plotly_map(fig, chart_key=f"chart_{pane_key}")
 
-    with col_panel:
-        _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="outline")
+    render_drc_two_pane(
+        _render_map,
+        lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="outline"),
+    )
 
 
 def display_placement_results(results_list, board):
@@ -449,9 +255,8 @@ def display_placement_results(results_list, board):
         return
 
     pane_key = "placement_main"
-    col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
 
-    with col_map:
+    def _render_map():
         fig = go.Figure()
         if board.outline_lines:
             x_lines, y_lines = [], []
@@ -514,24 +319,12 @@ def display_placement_results(results_list, board):
                 hovertext=hover_texts
             ))
 
-        fig.update_layout(
-            xaxis_title="X (mm)", yaxis_title="Y (mm)",
-            yaxis=dict(scaleanchor="x", scaleratio=1),
-            plot_bgcolor='black', paper_bgcolor='black',
-            font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
-            margin=dict(l=0, r=0, t=55, b=0),
-            dragmode='pan',
-            legend=_COMMON_LEGEND_LAYOUT
-        )
-        st.plotly_chart(
-            fig,
-            use_container_width=True,
-            config={'scrollZoom': True, 'displaylogo': False},
-            key=f"chart_{pane_key}",
-        )
+        render_plotly_map(fig, chart_key=f"chart_{pane_key}")
 
-    with col_panel:
-        _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="placement")
+    render_drc_two_pane(
+        _render_map,
+        lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="placement"),
+    )
 
 
 def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list, pane_key: str):
@@ -568,8 +361,8 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list, pane
                 f"<b>{t['TextStr']}</b> ({t['Type']})<br>角度: {t['Ori']:.1f}° / 線幅: {t['LineWidth']:.2f}mm<br>類似度: {t.get('Score', 1.0):.2f}"
             )
 
-    silk_polys = _iter_flat_polygons(silk_poly)
-    mask_polys = _iter_flat_polygons(mask_poly)
+    silk_polys = iter_flat_polygons(silk_poly)
+    mask_polys = iter_flat_polygons(mask_poly)
 
     text_conflict_x, text_conflict_y = [], []
     line_conflict_x, line_conflict_y = [], []
@@ -581,14 +374,14 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list, pane
             for idx in mask_tree.query(sp, predicate='intersects'):
                 inter = sp.intersection(mask_polys[int(idx)])
                 if not inter.is_empty:
-                    raw_inter_polys.extend(_iter_flat_polygons(inter))
+                    raw_inter_polys.extend(iter_flat_polygons(inter))
 
         if raw_inter_polys:
             merged_inter = unary_union(raw_inter_polys)
             strict_text_polys = [t['Polygon'].buffer(0.01) for t in gerber_texts if t.get('Polygon') is not None]
             text_tree = STRtree(strict_text_polys) if strict_text_polys else None
 
-            for geom in _iter_flat_polygons(merged_inter):
+            for geom in iter_flat_polygons(merged_inter):
                 if geom.area < 0.001:
                     continue
                 cx, cy = geom.centroid.x, geom.centroid.y
@@ -659,21 +452,7 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list, pane
     if pair_err_pts:
         fig.add_trace(go.Scatter(x=[p[0] for p in pair_err_pts], y=[p[1] for p in pair_err_pts], mode='markers', marker=dict(color='magenta', size=14, symbol='square-open', line=dict(width=3, color='magenta')), name='C**/C**S シルク囲み不足', hoverinfo='x+y'))
 
-    fig.update_layout(
-        xaxis_title="X (mm)", yaxis_title="Y (mm)",
-        yaxis=dict(scaleanchor="x", scaleratio=1),
-        plot_bgcolor='black', paper_bgcolor='black',
-        font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
-        margin=dict(l=0, r=0, t=55, b=0),
-        dragmode='pan',
-        legend=_COMMON_LEGEND_LAYOUT
-    )
-    st.plotly_chart(
-        fig,
-        use_container_width=True,
-        config={'scrollZoom': True, 'displaylogo': False},
-        key=f"chart_{pane_key}",
-    )
+    render_plotly_map(fig, chart_key=f"chart_{pane_key}")
 
 
 def display_silk_results(results_list, board):
@@ -684,25 +463,25 @@ def display_silk_results(results_list, board):
 
     with tab_top:
         pane_key = "silk_top"
-        col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
-        with col_map:
-            if board.top_silk_file:
+        render_drc_two_pane(
+            lambda: (
                 _plot_silk_hybrid_view(board.top_silk_file, board.top_mask_file, "Top", board, results_list, pane_key)
-            else:
-                st.info("Top面のシルクデータがありません。")
-        with col_panel:
-            _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="silk", side="Top")
+                if board.top_silk_file
+                else st.info("Top面のシルクデータがありません。")
+            ),
+            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="silk", side="Top"),
+        )
 
     with tab_bot:
         pane_key = "silk_bot"
-        col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
-        with col_map:
-            if board.bot_silk_file:
+        render_drc_two_pane(
+            lambda: (
                 _plot_silk_hybrid_view(board.bot_silk_file, board.bot_mask_file, "Bottom", board, results_list, pane_key)
-            else:
-                st.info("Bottom面のシルクデータがありません。")
-        with col_panel:
-            _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="silk", side="Bottom")
+                if board.bot_silk_file
+                else st.info("Bottom面のシルクデータがありません。")
+            ),
+            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="silk", side="Bottom"),
+        )
 
 
 def display_mask_results(results_list, board):
@@ -824,39 +603,23 @@ def display_mask_results(results_list, board):
                 name='メタルマスクエラー', hoverinfo='text', hovertext=err_texts
             ))
 
-        fig.update_layout(
-            xaxis_title="X (mm)", yaxis_title="Y (mm)",
-            yaxis=dict(scaleanchor="x", scaleratio=1),
-            plot_bgcolor='black', paper_bgcolor='black',
-            font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
-            margin=dict(l=0, r=0, t=55, b=0),
-            dragmode='pan',
-            legend=_COMMON_LEGEND_LAYOUT
-        )
-        st.plotly_chart(
-            fig,
-            use_container_width=True,
-            config={'scrollZoom': True, 'displaylogo': False},
-            key=f"chart_{pane_key}",
-        )
+        render_plotly_map(fig, chart_key=f"chart_{pane_key}")
 
     tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
 
     with tab_top:
         pane_key = "mask_top"
-        col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
-        with col_map:
-            _plot_mask_layer("Top", pane_key)
-        with col_panel:
-            _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="mask", side="Top")
+        render_drc_two_pane(
+            lambda: _plot_mask_layer("Top", pane_key),
+            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="mask", side="Top"),
+        )
 
     with tab_bot:
         pane_key = "mask_bot"
-        col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
-        with col_map:
-            _plot_mask_layer("Bottom", pane_key)
-        with col_panel:
-            _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="mask", side="Bottom")
+        render_drc_two_pane(
+            lambda: _plot_mask_layer("Bottom", pane_key),
+            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="mask", side="Bottom"),
+        )
 
 
 def display_pattern_results(results_list, board):
@@ -867,9 +630,8 @@ def display_pattern_results(results_list, board):
     for side, tab in zip(["Top", "Bottom"], [tab_top, tab_bot]):
         with tab:
             pane_key = f"pattern_{side.lower()}"
-            col_map, col_panel = st.columns(UNIFIED_PANE_RATIO)
 
-            with col_map:
+            def _render_map(cur_side=side, cur_pane_key=pane_key):
                 fig = go.Figure()
 
                 if board.outline_lines:
@@ -884,15 +646,15 @@ def display_pattern_results(results_list, board):
                         name='Outline', hoverinfo='skip'
                     ))
 
-                pt_poly = getattr(board, f"_cached_pt_{side.lower()}", None)
+                pt_poly = getattr(board, f"_cached_pt_{cur_side.lower()}", None)
                 if pt_poly and not pt_poly.is_empty:
-                    add_poly_trace(fig, pt_poly, 'rgba(210, 105, 30, 0.5)', f'{side} Pattern', 'rgba(210, 105, 30, 0.8)')
+                    add_poly_trace(fig, pt_poly, 'rgba(210, 105, 30, 0.5)', f'{cur_side} Pattern', 'rgba(210, 105, 30, 0.8)')
 
                 debug_polys_all = []
                 err_xs, err_ys, err_texts = [], [], []
 
                 for r in results_list:
-                    layer_info = r.get('layer_data', {}).get(side, {})
+                    layer_info = r.get('layer_data', {}).get(cur_side, {})
 
                     dps = layer_info.get('debug_polys', [])
                     if dps:
@@ -900,7 +662,7 @@ def display_pattern_results(results_list, board):
 
                     pts = layer_info.get('error_pts', [])
                     all_errs = r.get('errors', [])
-                    side_prefix = f"【{side}面】"
+                    side_prefix = f"【{cur_side}面】"
 
                     if pts and len(pts) == len([e for e in all_errs if side_prefix in e]):
                         side_errs = [e for e in all_errs if side_prefix in e]
@@ -912,7 +674,7 @@ def display_pattern_results(results_list, board):
                         for pt in pts:
                             err_xs.append(pt[0])
                             err_ys.append(pt[1])
-                            err_texts.append(f"{side}面エラー (詳細: 右側パネル参照)")
+                            err_texts.append(f"{cur_side}面エラー (詳細: 右側パネル参照)")
 
                 if debug_polys_all:
                     add_multi_poly_trace(fig, debug_polys_all, 'rgba(255, 0, 255, 0.4)', '判定領域 (デバッグ用)', 'magenta')
@@ -924,21 +686,11 @@ def display_pattern_results(results_list, board):
                         name='パターンエラー', hoverinfo='text', hovertext=err_texts
                     ))
 
-                fig.update_layout(
-                    xaxis_title="X (mm)", yaxis_title="Y (mm)",
-                    yaxis=dict(scaleanchor="x", scaleratio=1),
-                    plot_bgcolor='black', paper_bgcolor='black',
-                    font=dict(color='white'), height=UNIFIED_MAP_HEIGHT,
-                    margin=dict(l=0, r=0, t=55, b=0),
-                    dragmode='pan',
-                    legend=_COMMON_LEGEND_LAYOUT
-                )
-                st.plotly_chart(
-                    fig,
-                    use_container_width=True,
-                    config={'scrollZoom': True, 'displaylogo': False},
-                    key=f"chart_{pane_key}",
-                )
+                render_plotly_map(fig, chart_key=f"chart_{cur_pane_key}")
 
-            with col_panel:
-                _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="pattern", side=side)
+            render_drc_two_pane(
+                _render_map,
+                lambda cur_side=side, cur_pane_key=pane_key: _render_rule_navigator_panel(
+                    results_list, pane_key=cur_pane_key, cat_key="pattern", side=cur_side
+                ),
+            )

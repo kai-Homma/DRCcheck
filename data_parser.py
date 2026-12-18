@@ -8,6 +8,7 @@ from shapely.geometry import LineString, Point, Polygon, MultiPolygon, box
 from shapely.affinity import translate, rotate, scale
 from shapely.ops import polygonize, unary_union
 from data_model import BoardData
+from geom_utils import iter_flat_polygons, transform_pads_point
 
 _original_open = builtins.open
 def _patched_open(*args, **kwargs):
@@ -516,17 +517,14 @@ def parse_asc(asc_content, board):
 
                         rel_ori = -relative_ori if invert_coords else relative_ori
                         abs_ori = (current_part_data['PartOri'] + rel_ori) % 360
-                        rad = math.radians(current_part_data['PartOri'])
-
-                        if invert_coords:
-                            dx = -(val_x * math.cos(rad) - val_y * math.sin(rad))
-                            dy =   val_x * math.sin(rad) + val_y * math.cos(rad)
-                        else:
-                            dx =  val_x * math.cos(rad) - val_y * math.sin(rad)
-                            dy =  val_x * math.sin(rad) + val_y * math.cos(rad)
-
-                        abs_x = current_part_data['PartX'] + dx
-                        abs_y = current_part_data['PartY'] + dy
+                        abs_x, abs_y = transform_pads_point(
+                            val_x,
+                            val_y,
+                            is_mirror=invert_coords,
+                            ori_deg=current_part_data['PartOri'],
+                            ox=current_part_data['PartX'],
+                            oy=current_part_data['PartY'],
+                        )
 
                         board.silk_texts.append({
                             'Type': 'RefDes', 'TextStr': ref_key, 'Layer': actual_layer,
@@ -613,11 +611,7 @@ def _filter_external_vcut_annotations(outline_lines, gap_tol=0.15):
         return list(outline_lines)
 
     buffered_union = unary_union([p.buffer(0.5) for p in closed_polys])
-    comp_polys = (
-        [buffered_union]
-        if buffered_union.geom_type == "Polygon"
-        else list(buffered_union.geoms)
-    )
+    comp_polys = iter_flat_polygons(buffered_union)
     max_comp_area = max(g.area for g in comp_polys)
     valid_sheet_comps = [
         g for g in comp_polys if g.area >= max(10.0, max_comp_area * 0.05)
@@ -867,10 +861,7 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
 
             diff_area = healed_area.difference(merged_lines_final.buffer(0.01))
             if not diff_area.is_empty:
-                if diff_area.geom_type == 'Polygon':
-                    board.interpolated_polys = [diff_area]
-                elif hasattr(diff_area, 'geoms'):
-                    board.interpolated_polys = list(diff_area.geoms)
+                board.interpolated_polys = iter_flat_polygons(diff_area)
 
             if healed_area.geom_type in ('Polygon', 'MultiPolygon'):
                 valid_polys = [p for p in polygonize(healed_area.boundary) if p.area > 0.5]
@@ -891,11 +882,9 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
                     slit_polys_raw.append(p)
 
             if slit_polys_raw:
-                merged_slit = unary_union(slit_polys_raw)
-                board.slit_polys = [merged_slit] if merged_slit.geom_type == 'Polygon' else list(merged_slit.geoms)
+                board.slit_polys = iter_flat_polygons(unary_union(slit_polys_raw))
             if waste_polys_raw:
-                merged_waste = unary_union(waste_polys_raw)
-                board.waste_polys = [merged_waste] if merged_waste.geom_type == 'Polygon' else list(merged_waste.geoms)
+                board.waste_polys = iter_flat_polygons(unary_union(waste_polys_raw))
 
             centers, rel_centroids = [], []
             for cp in board.child_polys:
