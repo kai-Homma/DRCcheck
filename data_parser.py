@@ -304,8 +304,8 @@ def _filter_external_vcut_annotations(outline_lines, gap_tol=0.15):
 
 def _sample_outline_arc_primitive(p, scale_val):
     """
-    gerber の Arc プリミティブを円弧ポリラインと (cx, cy, r) へ変換する。
-    - フルサークル (start == end) は丸穴/基準穴のため (None, (cx, cy, r)) を返し、外形線には含めない。
+    gerber の Arc プリミティブを円弧ポリライン・(cx, cy, r)・スイープ角(度)へ変換する。
+    - フルサークル (start == end) は丸穴/基準穴のため (None, (cx, cy, r), 360.0) を返し、外形線には含めない。
     - 開いた円弧 (コーナーR・切り欠き等) は5度刻みでサンプリングした LineString を返す。
     """
     cx, cy = p.center[0] * scale_val, p.center[1] * scale_val
@@ -318,7 +318,7 @@ def _sample_outline_arc_primitive(p, scale_val):
     circle_info = (cx, cy, r_arc) if r_arc > 1e-5 else None
 
     if math.hypot(ex - sx, ey - sy) < 1e-4:
-        return None, circle_info
+        return None, circle_info, 360.0
 
     start_angle = math.atan2(sy - cy, sx - cx)
     end_angle = math.atan2(ey - cy, ex - cx)
@@ -330,7 +330,8 @@ def _sample_outline_arc_primitive(p, scale_val):
             start_angle += 2.0 * math.pi
 
     sweep = end_angle - start_angle
-    steps = max(8, int(math.ceil(abs(math.degrees(sweep)) / 5.0)))
+    sweep_deg = abs(math.degrees(sweep))
+    steps = max(8, int(math.ceil(sweep_deg / 5.0)))
     pts = [
         (
             cx + r_arc * math.cos(start_angle + sweep * (i / steps)),
@@ -340,7 +341,7 @@ def _sample_outline_arc_primitive(p, scale_val):
     ]
     pts[0] = (sx, sy)
     pts[-1] = (ex, ey)
-    return LineString(pts), circle_info
+    return LineString(pts), circle_info, sweep_deg
 
 
 def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
@@ -355,6 +356,7 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
         cam = gerber.read(tmp_path)
         scale_val = 25.4 if cam.units == 'inch' else 1.0
         raw_lines, circles = [], []
+        open_arc_sweep_map = {}  # {(round_cx, round_cy, round_r): [cx, cy, r, total_sweep_deg]}
 
         for p in cam.primitives:
             p_type = type(p).__name__
@@ -364,15 +366,37 @@ def parse_outline(ol_file, board, expected_vcut_v, expected_vcut_h):
                 if math.hypot(x2 - x1, y2 - y1) > 1e-5:
                     raw_lines.append(LineString([(x1, y1), (x2, y2)]))
             elif p_type == 'Arc' and hasattr(p, 'center'):
-                arc_line, c_info = _sample_outline_arc_primitive(p, scale_val)
+                arc_line, c_info, sweep_deg = _sample_outline_arc_primitive(p, scale_val)
                 if arc_line is not None:
                     raw_lines.append(arc_line)
-                if c_info is not None:
+                    # 開いた円弧(コーナーR等)は単独では丸穴にせず、同中心・同径で合計350度以上閉じる場合のみ丸穴として収録
+                    if c_info is not None:
+                        key_c = (round(c_info[0], 2), round(c_info[1], 2), round(c_info[2], 2))
+                        if key_c not in open_arc_sweep_map:
+                            open_arc_sweep_map[key_c] = [c_info[0], c_info[1], c_info[2], sweep_deg]
+                        else:
+                            open_arc_sweep_map[key_c][3] += sweep_deg
+                elif c_info is not None:
                     circles.append(c_info)
             elif p_type == 'Circle' and hasattr(p, 'diameter') and hasattr(p, 'position'):
                 r = (p.diameter / 2.0) * scale_val
                 cx, cy = p.position[0] * scale_val, p.position[1] * scale_val
+                if r > 1e-5:
+                    circles.append((cx, cy, r))
+
+        for cx, cy, r, tot_deg in open_arc_sweep_map.values():
+            if tot_deg >= 350.0:
                 circles.append((cx, cy, r))
+
+        # 同一中心・同半径の重複丸穴を排除
+        uniq_circles = []
+        seen_circles = set()
+        for cx, cy, r in circles:
+            ckey = (round(cx, 3), round(cy, 3), round(r, 3))
+            if ckey not in seen_circles:
+                seen_circles.add(ckey)
+                uniq_circles.append((cx, cy, r))
+        circles = uniq_circles
 
         if not raw_lines:
             return

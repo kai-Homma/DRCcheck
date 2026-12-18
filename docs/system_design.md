@@ -30,7 +30,7 @@ project_root/
 ├── geom_utils.py              # 共通幾何演算（ポリゴン展開・Plotly配列変換・PADS裏面座標変換の統一実装）
 ├── history_manager.py         # 履歴管理・SQLite(WAL)・無制限高速クエリ・3層圧縮保存・パターンB自動引継
 ├── data_model.py              # データモデル（BoardData クラスによる基板全体の状態管理）
-├── asc_parser.py              # PADS ASC 単一パス統合パーサー（部品・デカール・パッド・寸法線・VIA・*MISC*属性）
+├── asc_parser.py              # PADS ASC 単一パス統合パーサー（部品・デカール・表裏別パッド・寸法線・VIA定義/実径・*MISC*属性）
 ├── data_parser.py             # Gerberポリゴン/外形円弧パーサー・Vカット推定・BoardData組み立て窓口
 ├── silk_recognizer.py         # シルク文字認識モジュール（Gerber線分クラスタ抽出、ハイブリッド認識）
 ├── pads_font_template.json    # PADS標準ストロークフォント（Romansim）の実測テンプレート辞書
@@ -73,8 +73,8 @@ project_root/
 4. **遅延評価 (Lazy Evaluation):**
    * 最も重い「パターン層のGerberパース処理」は、`rule_pattern.py` 実行時に初めて実行。
    * 「ガーバービューワー」タブでは、検査時にパース済みの層キャッシュを再利用し、未パースの層（内層 `pt2`/`pt3` やドリル `.drl` 等）はチェックボックスをONにしたタイミングで初めてパースして座標配列をキャッシュ。
-5. **検査中レビュー反映と手動確定保存:** 全検査完了後、解析結果・図面・入力ファイルスナップショットを `st.session_state["inspection_cache"]` に保持。検査画面の各タブから入力したレビュー判定・メモは `draft_reviews` に保持され、「結果確認・保存」タブで保存ボタンを押したタイミングでDBへ一括登録される（保存操作時の再計算を防止）。
-6. **履歴ページでのオンデマンド生成とLRUキャッシュ:** 「ガーバー差分比較」および「実装図作成（DXF）」は、対象タブ内でユーザーが操作・生成実行した時のみ動作し、生成結果は上限付きセッションLRUキャッシュ（およびディスクキャッシュ）で管理してメモリ肥大化を防止。
+5. **検査中レビュー反映と手動確定保存:** 全検査完了後、解析結果・図面・入力ファイルスナップショットを `st.session_state["inspection_cache"]` に保持し、即座に履歴側と共通の遅延タブ風切替UI（`render_tab_nav_bar`）へ切り替える。検査画面の各タブから入力したレビュー判定・メモは `draft_reviews` に保持され、「結果確認・保存」タブ最上部の保存フォーム（層数は ASC `MAXIMUMLAYER` およびパターン層から自動検出）で保存ボタンを押したタイミングでDBへ一括登録される（保存操作時の再計算を防止）。
+6. **履歴ページでのセクション単位遅延読込とLRUキャッシュ:** 履歴詳細ページでは選択中の1セクション（および2面カテゴリの選択中の1面）のみをオンデマンドで読み込み・描画し、保存済みPlotly図面の全カテゴリ一括展開・一括送信を回避する。「ガーバー差分比較」および「実装図作成（DXF）」もユーザーが明示的に実行した時のみ動作し、生成結果・展開済み図面は上限付きセッションLRUキャッシュ（およびディスクキャッシュ）で管理してメモリ肥大化を防止。
 
 ---
 
@@ -82,7 +82,7 @@ project_root/
 
 ### 3.1. 共有設定・マスタモジュール (`config.py`)
 **複数モジュール間で共有するマスタ・アプリ基本設定のみ**を一元管理します（特定ルール専用の数値やアルゴリズム内部定数は各 `rules/rule_*.py` 等の先頭に配置し、1ファイル完結性を維持）。
-* **アプリ基本設定・工場マスタ:** `DEFAULT_DATA_STORE_DIR`, `FACTORIES`, `DEFAULT_FACTORY`, `FACTORY_MASK_SHAPE_RULES`, 層数・基板種別選択肢、デフォルトオフセット／面付け値。
+* **アプリ基本設定・工場マスタ:** `DEFAULT_DATA_STORE_DIR`, `FACTORIES`, `DEFAULT_FACTORY`, `FACTORY_MASK_SHAPE_RULES`, 層数選択肢（`LAYER_COUNT_OPTIONS`）、基板種別選択肢（`BOARD_CATEGORY_OPTIONS`: 制御 / 表示 / IF / アナログ / LED / SW / メイン / その他）、デフォルトオフセット／面付け値。
 * **ファイル認識定義:** `UPLOAD_ALLOWED_EXTENSIONS`, `LAYER_FILE_TOKENS`。
 * **特殊・除外部品マスタ:** `NON_MOUNT_CATEGORIES`, `NON_INSPECT_PART_TYPES`, `TOOLING_PART_TYPES`, `RCGMARK_PREFIX`, 未実装判定定義（`UNMOUNTED_ATTR_KEYS`, `UNMOUNTED_KEYWORD`）。
 * **横断共有寸法・仕様:** 部品配置・メタルマスク共通のSMD禁止エリア（`SMD_KEEPOUT_BL_MM`, `SMD_KEEPOUT_BR_MM`）、PADS基本単位倍率、`ASC_CANONICAL_ATTR_KEYS`、`PART_LIST_COLUMNS`。
@@ -99,7 +99,7 @@ project_root/
 ### 3.3. PADS ASC 統合パーサー (`asc_parser.py`) ＆ Gerberパーサー (`data_parser.py`)
 * **PADS ASC 単一パス統合パーサー (`asc_parser.py`):**
   * 従来4箇所に分散していた `.asc` 解析を `parse_pads_asc_text()` に完全統合し、`apply_asc_to_board()` で `BoardData` へ格納（単体テスト等で生テキストのみ設定された場合は `ensure_asc_parsed()` が遅延解析）。
-  * 1回の走査で単位倍率（BASIC / MILS / INCHES / METRIC）、`*LINES*`（Vカット／プレスガイド寸法線・Vcutテキスト指示数）、`*PARTDECAL*`（外形プリミティブ・端子・PADスタック・SMD/TH判定・ラベル）、`*PARTTYPE*`、`*PART*`（`T` 始まり部品や数字始まりPartType対応・RefDesシルク座標展開）、`*TEXT*`、`*ROUTE*`（`*SIGNAL*` サブヘッダを含むVIA座標抽出）、`*MISC*`（引用符あり／なし両対応の全部品属性）を漏れなく構造化。
+  * 1回の走査で単位倍率（BASIC / MILS / INCHES / METRIC）、`*PCB*`（`MAXIMUMLAYER` による基板層数 `max_layer`）、`*LINES*`（Vカット／プレスガイド寸法線・Vcutテキスト指示数）、`*VIA*`（VIA名ごとのドリル径・Top(`-2`)/Inner(`-1`)/Bottom(`0`) 実ランド径および形状 `via_defs`）、`*PARTDECAL*`（外形プリミティブ・端子・PADスタック・実装面/反対面の厳密銅箔分離 `mounted_copper_pads` / `opposite_copper_pads`・SMD/TH判定・ラベル）、`*PARTTYPE*`、`*PART*`（`T` 始まり部品や数字始まりPartType対応・RefDesシルク座標展開）、`*TEXT*`、`*ROUTE*`（`*SIGNAL*` サブヘッダを含むVIA座標 `via_coords` および `via_defs` と紐付けた実径付きVIA一覧 `vias` の抽出）、`*MISC*`（引用符あり／なし両対応の全部品属性）を漏れなく構造化。
 * **Gerber・外形パーサー (`data_parser.py`):**
   * `build_board_data()` を入口とし、ASC解析は `asc_parser.apply_asc_to_board()` へ委譲。
   * **Gerberポリゴン変換 (`parse_gerber_to_polygons`):** 描画精度（`resolution=32`）を維持しつつ、ネガ抜き（`clear`）時のみ結合演算を行う高速変換。
@@ -113,7 +113,7 @@ project_root/
 * **裏面ミラー対応:** 透過図（文字のみ左右反転）で出力されるBottom面Gerberに対し、クラスタ中心での左右反転認識を実行。
 
 ### 3.5. 共通UIデザインシステム (`ui_components.py`) ＆ 描画モジュール (`viewer.py`)
-* **統一上部ナビゲーション (`render_top_nav_header`):** サイドバーおよび画面上部の総合判定KPI枠を廃止し、最上部の「検査」「履歴」切替ヘッダーと各カテゴリタブ見出しのステータスバッジ（`❌ (件数)` / `✅`）に情報を集約。
+* **統一上部ナビゲーション (`render_top_nav_header`) ＆ 共通タブ風切替バー (`render_tab_nav_bar`):** サイドバーおよび画面上部の総合判定KPI枠を廃止し、最上部の「検査」「履歴」切替ヘッダーと各カテゴリタブ見出しのステータスバッジ（`❌ (件数)` / `✅`）に情報を集約。検査完了後画面および履歴詳細画面のカテゴリ・表裏切替は `render_tab_nav_bar()`（枠なし・選択中赤下線、選択中の1画面のみ遅延描画）で見た目と挙動を統一。
 * **共通Plotly図面描画 (`render_plotly_map`) ＆ 2ペイン枠 (`render_drc_two_pane`):** 左7：図面 / 右3：ルール判定・レビューパネル（高さ `640px`）の2ペイン構成と、`dragmode='pan'`・`scrollZoom=True`・共通凡例レイアウトを統一適用。
 * **検査・履歴 共通レビューパネル (`render_review_panel`):**
   * 検査側（`draft_reviews` 下書き保存）と履歴側（SQLite `error_feedback` 即時保存）をコールバック差し替えで1本化。
@@ -126,9 +126,10 @@ project_root/
 * **同時アクセス耐性と無制限高速クエリ:**
   * SQLiteを `WAL` モード＋`busy_timeout=30秒` で運用。
   * `list_jobs(limit=None, include_review_counts=True)` により件数上限（旧1,000件制限）を撤廃。レビュー件数集計は相関サブクエリを廃して `LEFT JOIN (... GROUP BY job_id)` へ最適化し、プルダウン用途では `include_review_counts=False` でさらに高速取得。
-* **2画面モード切替と機種集約一覧 (`pages/1_history.py`):**
+* **2画面モード切替・機種集約一覧・遅延セクション描画 (`pages/1_history.py`):**
   * 上部切替で **「履歴一覧」** と **「詳細・図面」** の2画面を切り替え。共有URL（`?job_id=...`）アクセス時や保存直後は詳細画面をダイレクトに表示。
   * 履歴一覧は `group_jobs_by_board()` によりデフォルトで **1機種＝最新Revの1行** に集約表示し、「全バージョン表示」チェックで全版展開も可能。
+  * 詳細画面では `hm.load_plotly_figs(job_id, category=...)` により選択中の1カテゴリのみをオンデマンド展開してセッションLRUキャッシュで保持し、「ガーバー差分比較」「実装図作成」表示時は保存済みPlotly図面を一切読み込まない構成とする。
 * **過去機種からの改訂版／流用開始（2段階選択）:**
   * 履歴詳細の「修正版を再検査」ボタンだけでなく、検査画面（`app.py`）からも **「機種 → バージョン」** の2段階プルダウンで「改訂版（同型番・次Rev）」「流用（別型番・Rev.1）」を選択でき、未投入層のファイルを自動流用。
 * **Revアップ時のレビュー自動引き継ぎ（パターンB）:**
@@ -162,7 +163,7 @@ project_root/
 * **鋭角・スリット・隙間チェック:** 外形線の鋭角（88度未満）、スリット幅（1.0mm以上）、0.1mm以下の微小隙間による自動補間箇所の検出。
 
 ### 4.2. 部品配置関連ルール (`rules/rule_placement.py`)
-`asc_parser.ensure_asc_parsed(board)` の結果と外形データを組み合わせて面付け仮想展開を行い、配置ルールを検査します（裏面部品は `geom_utils.transform_pads_geom()` で統一変換）。
+`asc_parser.ensure_asc_parsed(board)` の結果と外形データを組み合わせて面付け仮想展開を行い、配置ルールを検査します（裏面部品は `geom_utils.transform_pads_geom()` で統一変換）。部品外形ポリゴンは部品面層（Layer 0 / 1 / 11、レジスト層 Level 21 は除外）から構築し、`_filter_external_aux_marks()` により本体外側に分離配置された1ピンマーク等の微小補助図形（長辺 1.5mm 以下・最大本体面積の 25% 以下・端子非内包）を自動除外します。
 * **特殊部品チェック:** プレスガイド (`PG`、端4〜50mm・対角非点対称・寸法線2箇所)、認識マーク (`RCGMARK1`、純粋なSMD実装面に対し上下7mm以上内側・子基板ごと対角非点対称)、Vカットテスト部品 (`TEST-VCUT`、片面で全Vカット線上に規定角度配置)、テストポイント (`TEST`、片面集約・同一面内2.5mm以上間隔)。
 * **物理的配置チェック:** 小型2パッド部品（長辺2.1mm以下）の縦向き配置、0.05mmグリッド、シート端5mm離隔および左右下SMD禁止エリア（`config.SMD_KEEPOUT_*`、`TEST-VCUT` 除外）。
 * **クリアランス・外形チェック:** 部品とVカット線間の直交距離（通常1.5mm / 抵抗縦横5.0mm / コンデンサ縦5.0mm・横10.0mm）、部品間距離（通常0.5mm / シールドペア0.3mm、`TEST-VCUT` 除外）、部品面層の外形線存在チェック。
@@ -179,10 +180,10 @@ ASCのSMD端子座標（`geom_utils.transform_pads_geom()` 統一）を検索枠
 * **クリアランス・禁止領域・フレーム:** 開口間クリアランス（0.2mm以上）、シート上下端4mmおよび左右下SMD禁止帯（`config.SMD_KEEPOUT_*`）への侵入、最外周フレーム存在確認。
 
 ### 4.5. パターン（銅箔）関連ルール (`rules/rule_pattern.py`)
-パッド外周 `+0.02mm` / `+0.05mm` の2本の1D境界ライン（ベタ被覆85%以上はスキップ）を用いて一括評価します（VIAは `board.via_coords` を参照しASC再パースなし）。
+パッド外周 `+0.02mm` / `+0.05mm` の2本の1D境界ライン（ベタ被覆85%以上はスキップ）を用いて一括評価します。VIAは `board.vias` から表裏それぞれの実ランド径を参照（未定義時はデフォルト値へフォールバック）し、部品パッドは実装面・反対面の厳密銅箔分離（`mounted_copper_pads` / `opposite_copper_pads`）と実銅箔ガーバー照合（被覆率50%未満はスキップ）により非スルー穴や銅箔なしピンを除外します。長丸（`OF`）パッドはカプセル形状で境界リングを展開します。
 * **2ピン部品 配線引き出し本数チェック:** 1005以下チップは2本以内、1005超は両ピン本数差1本以内。
 * **配線引き出し幅チェック:** 角形SMDパッドにおいて有効パッド幅を超える太い配線（または準ベタ包み込み引き出し）をNG。
-* **ティアドロップ検査（丸形パッド / DIP / VIA）:** 根元が0.05mm先より0.01mm以上太いテーパー形状、または根元幅がパッド径の0.8倍以上であれば合格。
+* **ティアドロップ検査（丸形・長丸パッド / DIP / VIA）:** 根元が0.05mm先より0.01mm以上太いテーパー形状、根元幅がパッド径の0.65倍以上（許容誤差0.015mm）、またはリング半周（50%）以上のベタ／広幅接続であれば合格。
 * **鋭角・クリアランス・捨て基板:** 銅箔凹角の60度未満（アシッドトラップ）、子基板外形（0.5mm）・Vカット（1.0mm）へのパターン侵入、捨て基板の銅箔残存率（30%以上）と2領域以上への分割。
 
 ---

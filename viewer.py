@@ -1,3 +1,4 @@
+import math
 import streamlit as st
 import pandas as pd
 from collections import defaultdict
@@ -17,6 +18,7 @@ from ui_components import (
     render_plotly_map,
     render_review_panel,
     render_drc_two_pane,
+    render_tab_nav_bar,
 )
 
 try:
@@ -182,6 +184,73 @@ def display_extracted_data(board_data):
         st.write("部品データが抽出されていません。")
 
 
+def _circles_to_xy_arrays(circles, steps: int = 36):
+    """(cx, cy, r) の丸穴リストを Plotly 描画用の None 区切り (x, y) 配列へ変換する"""
+    xs, ys = [], []
+    for cx, cy, r in (circles or []):
+        if r <= 1e-5:
+            continue
+        for i in range(steps + 1):
+            ang = (2.0 * math.pi * i) / steps
+            xs.append(cx + r * math.cos(ang))
+            ys.append(cy + r * math.sin(ang))
+        xs.append(None)
+        ys.append(None)
+    return xs, ys
+
+
+def _add_outline_trace(fig, board, line_color: str, line_width: float = 1.0, name: str = 'Outline', include_circles: bool = True):
+    """外形線 (board.outline_lines) および丸穴・基準穴 (board.circles) を背景Outlineトレースとして描画する"""
+    x_lines, y_lines = [], []
+    for line in (getattr(board, 'outline_lines', None) or []):
+        x, y = line.xy
+        x_lines.extend(list(x) + [None])
+        y_lines.extend(list(y) + [None])
+    if include_circles:
+        cx_arr, cy_arr = _circles_to_xy_arrays(getattr(board, 'circles', None))
+        x_lines.extend(cx_arr)
+        y_lines.extend(cy_arr)
+    if x_lines and y_lines:
+        fig.add_trace(go.Scatter(
+            x=x_lines, y=y_lines, mode='lines',
+            line=dict(color=line_color, width=line_width),
+            name=name, hoverinfo='skip'
+        ))
+
+
+def _add_outline_holes_trace(fig, board):
+    """外形チェックマップ用に、基準穴・丸穴 (board.circles) を視認性高く描画しホバーで径・中心を表示する"""
+    circles = getattr(board, 'circles', None) or []
+    valid_circles = [(cx, cy, r) for cx, cy, r in circles if r > 1e-5]
+    if not valid_circles:
+        return
+
+    hx, hy = _circles_to_xy_arrays(valid_circles, steps=36)
+    fig.add_trace(go.Scatter(
+        x=hx, y=hy,
+        fill='toself',
+        fillcolor='rgba(0, 0, 0, 0.70)',
+        mode='lines',
+        line=dict(color='rgba(255, 255, 255, 0.90)', width=1.4),
+        name='Holes / Circles',
+        hoverinfo='skip',
+    ))
+
+    fig.add_trace(go.Scatter(
+        x=[cx for cx, _, _ in valid_circles],
+        y=[cy for _, cy, _ in valid_circles],
+        mode='markers',
+        marker=dict(size=7, color='rgba(255, 255, 255, 0.01)'),
+        name='Hole Info',
+        showlegend=False,
+        hoverinfo='text',
+        hovertext=[
+            f"<b>丸穴 / 基準穴</b><br>直径: φ{r * 2.0:.2f}mm (r={r:.2f}mm)<br>中心: (X={cx:.2f}, Y={cy:.2f})"
+            for cx, cy, r in valid_circles
+        ],
+    ))
+
+
 def add_poly_trace(fig, poly, fillcolor, name, line_color, showlegend=True):
     x_all, y_all = geom_to_xy_arrays(poly, tolerance=0.01)
     if x_all and y_all:
@@ -211,12 +280,7 @@ def display_outline_results(results_list, board):
 
     def _render_map():
         fig = go.Figure()
-        x_lines, y_lines = [], []
-        for line in board.outline_lines:
-            x, y = line.xy
-            x_lines.extend(list(x) + [None])
-            y_lines.extend(list(y) + [None])
-        fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.5)', width=1), name='Gerber Lines', hoverinfo='skip'))
+        _add_outline_trace(fig, board, line_color='rgba(255,255,255,0.5)', line_width=1, name='Gerber Lines', include_circles=False)
 
         for i, vx in enumerate(board.v_cuts):
             fig.add_trace(go.Scatter(x=[vx, vx], y=[board.min_y - 5, board.max_y + 5], mode='lines', line=dict(color='magenta', width=2, dash='dash'), name='V-cut', showlegend=(i == 0 and not board.h_cuts)))
@@ -226,6 +290,7 @@ def display_outline_results(results_list, board):
         add_multi_poly_trace(fig, board.waste_polys, 'rgba(128, 128, 128, 0.4)', 'Waste', 'rgba(128,128,128,0.8)')
         add_multi_poly_trace(fig, board.slit_polys, 'rgba(255, 165, 0, 0.4)', 'Slit', 'rgba(255,165,0,0.8)')
         add_multi_poly_trace(fig, board.child_polys, 'rgba(65, 105, 225, 0.4)', 'Child Board', 'rgba(65,105,225,0.8)')
+        _add_outline_holes_trace(fig, board)
 
         error_colors = ['red', 'cyan', 'yellow', 'orange', 'purple']
         color_idx = 0
@@ -258,13 +323,7 @@ def display_placement_results(results_list, board):
 
     def _render_map():
         fig = go.Figure()
-        if board.outline_lines:
-            x_lines, y_lines = [], []
-            for line in board.outline_lines:
-                x, y = line.xy
-                x_lines.extend(list(x) + [None])
-                y_lines.extend(list(y) + [None])
-            fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.4)', width=1), name='Outline', hoverinfo='skip'))
+        _add_outline_trace(fig, board, line_color='rgba(255,255,255,0.4)', line_width=1, name='Outline', include_circles=True)
 
         for vx in board.v_cuts:
             fig.add_trace(go.Scatter(x=[vx, vx], y=[board.min_y - 5, board.max_y + 5], mode='lines', line=dict(color='magenta', width=1.5, dash='dash'), name='V-cut', showlegend=False))
@@ -416,13 +475,7 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list, pane
             other_err_pts.extend(pts)
 
     fig = go.Figure()
-    if board.outline_lines:
-        x_lines, y_lines = [], []
-        for line in board.outline_lines:
-            x, y = line.xy
-            x_lines.extend(list(x) + [None])
-            y_lines.extend(list(y) + [None])
-        fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.3)', width=1), name='Outline', hoverinfo='skip'))
+    _add_outline_trace(fig, board, line_color='rgba(255,255,255,0.3)', line_width=1, name='Outline', include_circles=True)
 
     add_poly_trace(fig, silk_poly, 'rgba(200, 200, 200, 0.4)', f'{side} Silk', 'rgba(200, 200, 200, 0.6)')
     if not mask_poly.is_empty:
@@ -455,36 +508,41 @@ def _plot_silk_hybrid_view(silk_file, mask_file, side, board, results_list, pane
     render_plotly_map(fig, chart_key=f"chart_{pane_key}")
 
 
-def display_silk_results(results_list, board):
+def display_silk_results(results_list, board, lazy_tabs: bool = False):
     if not results_list:
         return
 
-    tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
-
-    with tab_top:
-        pane_key = "silk_top"
+    def _render_side(side: str):
+        pane_key = f"silk_{'top' if side == 'Top' else 'bot'}"
+        silk_f = board.top_silk_file if side == "Top" else board.bot_silk_file
+        mask_f = board.top_mask_file if side == "Top" else board.bot_mask_file
         render_drc_two_pane(
             lambda: (
-                _plot_silk_hybrid_view(board.top_silk_file, board.top_mask_file, "Top", board, results_list, pane_key)
-                if board.top_silk_file
-                else st.info("Top面のシルクデータがありません。")
+                _plot_silk_hybrid_view(silk_f, mask_f, side, board, results_list, pane_key)
+                if silk_f
+                else st.info(f"{side}面のシルクデータがありません。")
             ),
-            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="silk", side="Top"),
+            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="silk", side=side),
         )
 
-    with tab_bot:
-        pane_key = "silk_bot"
-        render_drc_two_pane(
-            lambda: (
-                _plot_silk_hybrid_view(board.bot_silk_file, board.bot_mask_file, "Bottom", board, results_list, pane_key)
-                if board.bot_silk_file
-                else st.info("Bottom面のシルクデータがありません。")
-            ),
-            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="silk", side="Bottom"),
+    if lazy_tabs:
+        run_id = st.session_state.get("insp_run_id", "cur")
+        active_side = render_tab_nav_bar(
+            [("Top", "Top面 マップ"), ("Bottom", "Bottom面 マップ")],
+            state_key=f"insp_side_{run_id}_silk",
+            btn_prefix=f"insp_side_btn_{run_id}_silk",
+            compact_left=True,
         )
+        _render_side(active_side)
+    else:
+        tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
+        with tab_top:
+            _render_side("Top")
+        with tab_bot:
+            _render_side("Bottom")
 
 
-def display_mask_results(results_list, board):
+def display_mask_results(results_list, board, lazy_tabs: bool = False):
     if not results_list:
         st.info("メタルマスクチェックが実行されていません。")
         return
@@ -553,13 +611,7 @@ def display_mask_results(results_list, board):
 
         fig = go.Figure()
 
-        if board.outline_lines:
-            x_lines, y_lines = [], []
-            for line in board.outline_lines:
-                x, y = line.xy
-                x_lines.extend(list(x) + [None])
-                y_lines.extend(list(y) + [None])
-            fig.add_trace(go.Scatter(x=x_lines, y=y_lines, mode='lines', line=dict(color='rgba(255,255,255,0.3)', width=1), name='Outline', hoverinfo='skip'))
+        _add_outline_trace(fig, board, line_color='rgba(255,255,255,0.3)', line_width=1, name='Outline', include_circles=True)
 
         if resist_gerber_poly and not resist_gerber_poly.is_empty:
             add_poly_trace(fig, resist_gerber_poly, 'rgba(0, 160, 0, 0.28)', f'{side} Solder Mask (Gerber)', 'rgba(0, 210, 0, 0.65)')
@@ -605,92 +657,102 @@ def display_mask_results(results_list, board):
 
         render_plotly_map(fig, chart_key=f"chart_{pane_key}")
 
-    tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
-
-    with tab_top:
-        pane_key = "mask_top"
+    def _render_side(side: str):
+        pane_key = f"mask_{'top' if side == 'Top' else 'bot'}"
         render_drc_two_pane(
-            lambda: _plot_mask_layer("Top", pane_key),
-            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="mask", side="Top"),
+            lambda: _plot_mask_layer(side, pane_key),
+            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="mask", side=side),
         )
 
-    with tab_bot:
-        pane_key = "mask_bot"
-        render_drc_two_pane(
-            lambda: _plot_mask_layer("Bottom", pane_key),
-            lambda: _render_rule_navigator_panel(results_list, pane_key=pane_key, cat_key="mask", side="Bottom"),
+    if lazy_tabs:
+        run_id = st.session_state.get("insp_run_id", "cur")
+        active_side = render_tab_nav_bar(
+            [("Top", "Top面 マップ"), ("Bottom", "Bottom面 マップ")],
+            state_key=f"insp_side_{run_id}_mask",
+            btn_prefix=f"insp_side_btn_{run_id}_mask",
+            compact_left=True,
         )
+        _render_side(active_side)
+    else:
+        tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
+        with tab_top:
+            _render_side("Top")
+        with tab_bot:
+            _render_side("Bottom")
 
 
-def display_pattern_results(results_list, board):
+def display_pattern_results(results_list, board, lazy_tabs: bool = False):
     if not results_list:
         return
 
-    tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
-    for side, tab in zip(["Top", "Bottom"], [tab_top, tab_bot]):
-        with tab:
-            pane_key = f"pattern_{side.lower()}"
+    def _render_side(side: str):
+        pane_key = f"pattern_{side.lower()}"
 
-            def _render_map(cur_side=side, cur_pane_key=pane_key):
-                fig = go.Figure()
+        def _render_map(cur_side=side, cur_pane_key=pane_key):
+            fig = go.Figure()
 
-                if board.outline_lines:
-                    x_lines, y_lines = [], []
-                    for line in board.outline_lines:
-                        x, y = line.xy
-                        x_lines.extend(list(x) + [None])
-                        y_lines.extend(list(y) + [None])
-                    fig.add_trace(go.Scatter(
-                        x=x_lines, y=y_lines, mode='lines',
-                        line=dict(color='rgba(255,255,255,0.4)', width=1),
-                        name='Outline', hoverinfo='skip'
-                    ))
+            _add_outline_trace(fig, board, line_color='rgba(255,255,255,0.4)', line_width=1, name='Outline', include_circles=True)
 
-                pt_poly = getattr(board, f"_cached_pt_{cur_side.lower()}", None)
-                if pt_poly and not pt_poly.is_empty:
-                    add_poly_trace(fig, pt_poly, 'rgba(210, 105, 30, 0.5)', f'{cur_side} Pattern', 'rgba(210, 105, 30, 0.8)')
+            pt_poly = getattr(board, f"_cached_pt_{cur_side.lower()}", None)
+            if pt_poly and not pt_poly.is_empty:
+                add_poly_trace(fig, pt_poly, 'rgba(210, 105, 30, 0.5)', f'{cur_side} Pattern', 'rgba(210, 105, 30, 0.8)')
 
-                debug_polys_all = []
-                err_xs, err_ys, err_texts = [], [], []
+            debug_polys_all = []
+            err_xs, err_ys, err_texts = [], [], []
 
-                for r in results_list:
-                    layer_info = r.get('layer_data', {}).get(cur_side, {})
+            for r in results_list:
+                layer_info = r.get('layer_data', {}).get(cur_side, {})
 
-                    dps = layer_info.get('debug_polys', [])
-                    if dps:
-                        debug_polys_all.extend(dps)
+                dps = layer_info.get('debug_polys', [])
+                if dps:
+                    debug_polys_all.extend(dps)
 
-                    pts = layer_info.get('error_pts', [])
-                    all_errs = r.get('errors', [])
-                    side_prefix = f"【{cur_side}面】"
+                pts = layer_info.get('error_pts', [])
+                all_errs = r.get('errors', [])
+                side_prefix = f"【{cur_side}面】"
 
-                    if pts and len(pts) == len([e for e in all_errs if side_prefix in e]):
-                        side_errs = [e for e in all_errs if side_prefix in e]
-                        for pt, txt in zip(pts, side_errs):
-                            err_xs.append(pt[0])
-                            err_ys.append(pt[1])
-                            err_texts.append(txt)
-                    elif pts:
-                        for pt in pts:
-                            err_xs.append(pt[0])
-                            err_ys.append(pt[1])
-                            err_texts.append(f"{cur_side}面エラー (詳細: 右側パネル参照)")
+                if pts and len(pts) == len([e for e in all_errs if side_prefix in e]):
+                    side_errs = [e for e in all_errs if side_prefix in e]
+                    for pt, txt in zip(pts, side_errs):
+                        err_xs.append(pt[0])
+                        err_ys.append(pt[1])
+                        err_texts.append(txt)
+                elif pts:
+                    for pt in pts:
+                        err_xs.append(pt[0])
+                        err_ys.append(pt[1])
+                        err_texts.append(f"{cur_side}面エラー (詳細: 右側パネル参照)")
 
-                if debug_polys_all:
-                    add_multi_poly_trace(fig, debug_polys_all, 'rgba(255, 0, 255, 0.4)', '判定領域 (デバッグ用)', 'magenta')
+            if debug_polys_all:
+                add_multi_poly_trace(fig, debug_polys_all, 'rgba(255, 0, 255, 0.4)', '判定領域 (デバッグ用)', 'magenta')
 
-                if err_xs:
-                    fig.add_trace(go.Scatter(
-                        x=err_xs, y=err_ys, mode='markers',
-                        marker=dict(color='red', size=14, symbol='x', line=dict(width=3, color='red')),
-                        name='パターンエラー', hoverinfo='text', hovertext=err_texts
-                    ))
+            if err_xs:
+                fig.add_trace(go.Scatter(
+                    x=err_xs, y=err_ys, mode='markers',
+                    marker=dict(color='red', size=14, symbol='x', line=dict(width=3, color='red')),
+                    name='パターンエラー', hoverinfo='text', hovertext=err_texts
+                ))
 
-                render_plotly_map(fig, chart_key=f"chart_{cur_pane_key}")
+            render_plotly_map(fig, chart_key=f"chart_{cur_pane_key}")
 
-            render_drc_two_pane(
-                _render_map,
-                lambda cur_side=side, cur_pane_key=pane_key: _render_rule_navigator_panel(
-                    results_list, pane_key=cur_pane_key, cat_key="pattern", side=cur_side
-                ),
-            )
+        render_drc_two_pane(
+            _render_map,
+            lambda cur_side=side, cur_pane_key=pane_key: _render_rule_navigator_panel(
+                results_list, pane_key=cur_pane_key, cat_key="pattern", side=cur_side
+            ),
+        )
+
+    if lazy_tabs:
+        run_id = st.session_state.get("insp_run_id", "cur")
+        active_side = render_tab_nav_bar(
+            [("Top", "Top面 マップ"), ("Bottom", "Bottom面 マップ")],
+            state_key=f"insp_side_{run_id}_pattern",
+            btn_prefix=f"insp_side_btn_{run_id}_pattern",
+            compact_left=True,
+        )
+        _render_side(active_side)
+    else:
+        tab_top, tab_bot = st.tabs(["Top面 マップ", "Bottom面 マップ"])
+        for side, tab in zip(["Top", "Bottom"], [tab_top, tab_bot]):
+            with tab:
+                _render_side(side)

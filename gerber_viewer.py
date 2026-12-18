@@ -6,6 +6,7 @@ gerber_viewer.py
 """
 
 import io
+import math
 import re
 import json
 import gzip
@@ -327,13 +328,23 @@ def display_gerber_viewer(board, files_snapshot: dict):
         status_slot = st.empty()
 
         for sk, label, fill_c, line_c, cache_attr in selected_entries:
-            if sk == "outline" and getattr(board, "outline_lines", None):
+            if sk == "outline" and (getattr(board, "outline_lines", None) or getattr(board, "circles", None)):
                 x_lines, y_lines = [], []
-                for line in board.outline_lines:
+                for line in (getattr(board, "outline_lines", None) or []):
                     x, y = line.xy
                     x_lines.extend(list(x))
                     x_lines.append(None)
                     y_lines.extend(list(y))
+                    y_lines.append(None)
+                for cx, cy, r in (getattr(board, "circles", None) or []):
+                    if r <= 1e-5:
+                        continue
+                    steps = 36
+                    for idx_c in range(steps + 1):
+                        ang = (2.0 * math.pi * idx_c) / steps
+                        x_lines.append(cx + r * math.cos(ang))
+                        y_lines.append(cy + r * math.sin(ang))
+                    x_lines.append(None)
                     y_lines.append(None)
                 fig.add_trace(
                     go.Scatter(
@@ -371,7 +382,7 @@ def display_gerber_viewer(board, files_snapshot: dict):
 
 
 # =========================================================
-# 2. 履歴ページ用：前回ガーバーとのオーバーレイ差分比較
+# 2. 履歴ページ用：前回ガーバーとのオーバーレイ差分比較（オンデマンド読込）
 # =========================================================
 def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dict):
     st.subheader("ガーバー オーバーレイ差分比較")
@@ -408,8 +419,8 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
         default_board = cur_board_code
         default_job_id = target["job_id"]
 
-    c_sel1, c_sel2, c_sel3, c_sel4, c_sel5 = st.columns([1.6, 1.5, 1.2, 0.85, 1.15])
-    with c_sel1:
+    c_top1, c_top2, c_top3 = st.columns([2.2, 2.2, 1.4])
+    with c_top1:
         before_board = st.selectbox(
             "比較元 機種（Before：赤色）",
             options=board_codes,
@@ -427,7 +438,7 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
     ver_map = {j["job_id"]: j for j in ver_jobs}
     def_ver_idx = ver_ids.index(default_job_id) if (before_board == default_board and default_job_id in ver_ids) else 0
 
-    with c_sel2:
+    with c_top2:
         before_job_id = st.selectbox(
             "比較元 バージョン",
             options=ver_ids,
@@ -435,6 +446,32 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
             format_func=lambda jid: format_job_rev_label(ver_map[jid]),
             key=f"diff_before_ver_{current_job_id}_{before_board}",
         )
+
+    pair_key = (current_job_id, before_job_id)
+    is_pair_loaded = bool(lru_cache_get("_diff_loaded_pairs", pair_key, False))
+
+    with c_top3:
+        st.write("")
+        load_clicked = st.button(
+            "▶ 差分比較を読み込む" if not is_pair_loaded else "差分比較を再読込",
+            type="primary" if not is_pair_loaded else "secondary",
+            use_container_width=True,
+            key=f"diff_load_btn_{current_job_id}_{before_job_id}",
+        )
+
+    if load_clicked:
+        lru_cache_set("_diff_loaded_pairs", pair_key, True, SESSION_CACHE_MAX_DIFF_ZIPS * 2)
+        is_pair_loaded = True
+
+    # 詳細画面表示直後（ボタン未押下時）はZIP展開・ガーバー解析を一切実行せず即リターン
+    if not is_pair_loaded:
+        before_job_info = ver_map.get(before_job_id, {})
+        before_rev = before_job_info.get("revision", "Before")
+        st.info(
+            f"比較元（`{before_board} / {before_rev}`）を確認のうえ、"
+            "**「▶ 差分比較を読み込む」** をクリックするとガーバーの展開とオーバーレイ表示を開始します。"
+        )
+        return
 
     def _load_job_raw(jid: str):
         cached = lru_cache_get("_diff_zip_cache", jid)
@@ -445,8 +482,9 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
         lru_cache_set("_diff_zip_cache", jid, val, SESSION_CACHE_MAX_DIFF_ZIPS)
         return val
 
-    after_files, after_raw_params = _load_job_raw(current_job_id)
-    before_files, before_raw_params = _load_job_raw(before_job_id)
+    with st.spinner("比較対象の生データZIPを展開しています..."):
+        after_files, after_raw_params = _load_job_raw(current_job_id)
+        before_files, before_raw_params = _load_job_raw(before_job_id)
 
     after_ox, after_oy = _resolve_job_offsets(hm, current_job_id, after_raw_params, current_structured)
     before_ox, before_oy = _resolve_job_offsets(hm, before_job_id, before_raw_params, None)
@@ -469,31 +507,37 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
     opt_labels = {o[0]: o[1] for o in layer_options}
     default_layer_idx = opt_keys.index("top_pattern") if "top_pattern" in opt_keys else 0
 
-    with c_sel3:
+    c_l1, c_l2, c_l3 = st.columns([2.2, 1.2, 1.4])
+    with c_l1:
         selected_layer = st.selectbox(
             "比較する層",
             options=opt_keys,
             index=default_layer_idx,
             format_func=lambda k: opt_labels[k],
-            key=f"diff_layer_sel_{current_job_id}",
+            key=f"diff_layer_sel_{current_job_id}_{before_job_id}",
         )
-    with c_sel4:
+    with c_l2:
         st.write("")
-        show_outline = st.checkbox("外形線を表示", value=True, key=f"diff_show_ol_{current_job_id}")
+        show_outline = st.checkbox(
+            "外形線を表示",
+            value=True,
+            key=f"diff_show_ol_{current_job_id}_{before_job_id}",
+        )
 
     status_box = st.empty()
 
-    with c_sel5:
+    with c_l3:
         st.write("")
         if st.button(
             "全層を一括事前読込",
             use_container_width=True,
             key=f"diff_preload_{current_job_id}_{before_job_id}",
         ):
-            for idx_k, sk_item in enumerate(opt_keys, start=1):
-                status_box.caption(f"キャッシュ作成中 ({idx_k}/{len(opt_keys)}): {opt_labels[sk_item]}")
-                _get_or_build_job_layer_xy(hm, before_job_id, before_files, before_ox, before_oy, sk_item)
-                _get_or_build_job_layer_xy(hm, current_job_id, after_files, after_ox, after_oy, sk_item)
+            with st.spinner("全層のキャッシュを作成しています..."):
+                for idx_k, sk_item in enumerate(opt_keys, start=1):
+                    status_box.caption(f"キャッシュ作成中 ({idx_k}/{len(opt_keys)}): {opt_labels[sk_item]}")
+                    _get_or_build_job_layer_xy(hm, before_job_id, before_files, before_ox, before_oy, sk_item)
+                    _get_or_build_job_layer_xy(hm, current_job_id, after_files, after_ox, after_oy, sk_item)
             status_box.empty()
             st.toast("全層のディスクキャッシュを作成しました。再起動後も即座に切り替わります。")
 
@@ -507,10 +551,9 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
         "重なった箇所は色が混ざり、追加・削除・移動した箇所が赤またはシアンで浮き上がります。"
     )
 
-    status_box.caption(f"{opt_labels[selected_layer]} のオーバーレイを読み込み中...")
-    bx, by = _get_or_build_job_layer_xy(hm, before_job_id, before_files, before_ox, before_oy, selected_layer)
-    ax, ay = _get_or_build_job_layer_xy(hm, current_job_id, after_files, after_ox, after_oy, selected_layer)
-    status_box.empty()
+    with st.spinner(f"{opt_labels[selected_layer]} のオーバーレイを読み込み中..."):
+        bx, by = _get_or_build_job_layer_xy(hm, before_job_id, before_files, before_ox, before_oy, selected_layer)
+        ax, ay = _get_or_build_job_layer_xy(hm, current_job_id, after_files, after_ox, after_oy, selected_layer)
 
     if not bx and not ax:
         st.warning(f"選択された層（{opt_labels[selected_layer]}）の図形データが空でした。別の層を選択してください。")
@@ -519,9 +562,10 @@ def display_gerber_overlay_diff(hm, current_job_id: str, current_structured: dic
     fig = go.Figure()
 
     if show_outline and selected_layer != "outline" and after_files.get("outline") is not None:
-        ox_arr, oy_arr = _get_or_build_job_layer_xy(
-            hm, current_job_id, after_files, after_ox, after_oy, "outline"
-        )
+        with st.spinner("外形線を読み込み中..."):
+            ox_arr, oy_arr = _get_or_build_job_layer_xy(
+                hm, current_job_id, after_files, after_ox, after_oy, "outline"
+            )
         _add_xy_trace(fig, ox_arr, oy_arr, "rgba(255, 255, 255, 0.02)", "rgba(255, 255, 255, 0.45)", "Outline (After)")
 
     _add_xy_trace(fig, bx, by, "rgba(255, 50, 50, 0.45)", "rgba(255, 90, 90, 0.90)", f"Before ({before_board} {before_rev})")

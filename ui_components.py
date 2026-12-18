@@ -44,8 +44,18 @@ COMMON_LEGEND_LAYOUT: Dict[str, Any] = dict(
     y=1.02,
     xanchor="left",
     x=0,
-    font=dict(size=11),
+    font=dict(size=11, color="#FFFFFF"),
     bgcolor="rgba(0,0,0,0)",
+)
+
+COMMON_LIGHT_LEGEND_LAYOUT: Dict[str, Any] = dict(
+    orientation="h",
+    yanchor="bottom",
+    y=1.02,
+    xanchor="left",
+    x=0,
+    font=dict(size=11, color="#111827"),
+    bgcolor="rgba(255,255,255,0)",
 )
 
 
@@ -157,6 +167,62 @@ def render_top_nav_header(active_page: str = "inspect", page_subtitle: str = "")
         .drc-badge-pass { background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
         .drc-badge-fail { background: #FEE2E2; color: #991B1B; border: 1px solid #FCA5A5; }
         .drc-badge-skip { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; }
+        /* 共通タブ風切替バー (render_tab_nav_bar 用: 枠線なし・選択中のみ赤下線) */
+        .element-container:has(.drc-tab-bar-anchor),
+        .stElementContainer:has(.drc-tab-bar-anchor) {
+            display: none !important;
+        }
+        .element-container:has(.drc-tab-bar-anchor) + div,
+        .stElementContainer:has(.drc-tab-bar-anchor) + div {
+            border-bottom: 1px solid rgba(128, 128, 128, 0.28) !important;
+            margin-bottom: 0.65rem !important;
+        }
+        .element-container:has(.drc-tab-bar-anchor) + div [data-testid="stHorizontalBlock"],
+        .stElementContainer:has(.drc-tab-bar-anchor) + div [data-testid="stHorizontalBlock"],
+        .element-container:has(.drc-tab-bar-anchor) + div[data-testid="stHorizontalBlock"],
+        .stElementContainer:has(.drc-tab-bar-anchor) + div[data-testid="stHorizontalBlock"] {
+            gap: 0.2rem !important;
+        }
+        .element-container:has(.drc-tab-bar-anchor) + div button,
+        .stElementContainer:has(.drc-tab-bar-anchor) + div button {
+            background: transparent !important;
+            border: none !important;
+            border-bottom: 2px solid transparent !important;
+            border-radius: 0 !important;
+            box-shadow: none !important;
+            padding: 0.35rem 0.25rem 0.5rem 0.25rem !important;
+            min-height: 0 !important;
+            margin-bottom: -1px !important;
+            transition: color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+        }
+        .element-container:has(.drc-tab-bar-anchor) + div button p,
+        .stElementContainer:has(.drc-tab-bar-anchor) + div button p {
+            font-weight: 600 !important;
+            font-size: 0.90rem !important;
+            white-space: nowrap !important;
+        }
+        .element-container:has(.drc-tab-bar-anchor) + div button[data-testid$="Button-secondary"],
+        .stElementContainer:has(.drc-tab-bar-anchor) + div button[data-testid$="Button-secondary"],
+        .element-container:has(.drc-tab-bar-anchor) + div button[kind="secondary"],
+        .stElementContainer:has(.drc-tab-bar-anchor) + div button[kind="secondary"] {
+            color: inherit !important;
+            opacity: 0.72 !important;
+        }
+        .element-container:has(.drc-tab-bar-anchor) + div button[data-testid$="Button-secondary"]:hover,
+        .stElementContainer:has(.drc-tab-bar-anchor) + div button[data-testid$="Button-secondary"]:hover,
+        .element-container:has(.drc-tab-bar-anchor) + div button[kind="secondary"]:hover,
+        .stElementContainer:has(.drc-tab-bar-anchor) + div button[kind="secondary"]:hover {
+            color: #FF4B4B !important;
+            opacity: 1 !important;
+        }
+        .element-container:has(.drc-tab-bar-anchor) + div button[data-testid$="Button-primary"],
+        .stElementContainer:has(.drc-tab-bar-anchor) + div button[data-testid$="Button-primary"],
+        .element-container:has(.drc-tab-bar-anchor) + div button[kind="primary"],
+        .stElementContainer:has(.drc-tab-bar-anchor) + div button[kind="primary"] {
+            color: #FF4B4B !important;
+            opacity: 1 !important;
+            border-bottom: 2px solid #FF4B4B !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -193,6 +259,60 @@ def render_top_nav_header(active_page: str = "inspect", page_subtitle: str = "")
                 st.switch_page("pages/1_history.py")
 
     st.markdown("<hr style='margin:0.4rem 0 0.75rem 0;'>", unsafe_allow_html=True)
+
+
+def _estimate_tab_label_weight(label: str) -> float:
+    """日本語全角文字・絵文字・半角文字の表示幅比からカラム比率を見積もる"""
+    w = 0.0
+    for ch in str(label or ""):
+        w += 1.0 if ord(ch) < 128 else 1.85
+    return max(w + 2.5, 8.0)
+
+
+def render_tab_nav_bar(
+    items: List[Tuple[str, str]],
+    state_key: str,
+    btn_prefix: str,
+    default_key: Optional[str] = None,
+    compact_left: bool = False,
+) -> str:
+    """
+    検査完了後画面・履歴詳細画面で共通使用する、st.tabs() 風の遅延切替バー。
+    選択中の1タブのみを後続処理で描画することで、大容量基板での全タブ一括送信・
+    ブラウザ詰まりを防ぎつつ、検査側と履歴側で統一された下線タブUIを提供する。
+    """
+    if not items:
+        return ""
+
+    keys = [k for k, _ in items]
+    cur_key = st.session_state.get(state_key)
+    if cur_key not in keys:
+        cur_key = default_key if (default_key in keys) else keys[0]
+        st.session_state[state_key] = cur_key
+
+    st.markdown('<div class="drc-tab-bar-anchor"></div>', unsafe_allow_html=True)
+
+    weights = [_estimate_tab_label_weight(lbl) for _, lbl in items]
+    if compact_left:
+        total_w = sum(weights)
+        spacer_w = max(total_w * 1.4, 38.0)
+        cols = st.columns(weights + [spacer_w])
+    else:
+        cols = st.columns(weights)
+
+    for col_t, (k, lbl) in zip(cols, items):
+        with col_t:
+            if st.button(
+                lbl,
+                type="primary" if cur_key == k else "secondary",
+                use_container_width=True,
+                key=f"{btn_prefix}_{k}",
+            ):
+                if cur_key != k:
+                    st.session_state[state_key] = k
+                    st.rerun()
+
+    return cur_key
 
 
 def apply_common_sidebar_style_and_nav(active_page: str = "inspect") -> None:
@@ -265,31 +385,49 @@ def render_plotly_map(
 ) -> None:
     """
     検査画面・履歴画面・ガーバービューワーで共通のPlotly図面レイアウトを適用し描画する。
+    Streamlit の Light / Dark テーマ切替による文字色・凡例色の自動上書きを防ぐため、
+    CAD黒背景時は plotly_dark テンプレート＋白文字を明示し theme=None で描画する。
     ※ st.plotly_chart を直接呼び出すため capture_plotly_figs() フックがそのまま機能する。
     """
     if apply_cad_dark_style:
         fig.update_layout(
+            template="plotly_dark",
             xaxis_title="X (mm)",
             yaxis_title="Y (mm)",
             yaxis=dict(scaleanchor="x", scaleratio=1),
             plot_bgcolor="black",
             paper_bgcolor="black",
-            font=dict(color="white"),
+            font=dict(color="#FFFFFF"),
             height=height,
             margin=dict(l=0, r=0, t=55, b=0),
             dragmode="pan",
             legend=COMMON_LEGEND_LAYOUT,
         )
     else:
-        fig.update_layout(
-            height=height,
-            margin=dict(l=0, r=0, t=55, b=0),
-            legend=COMMON_LEGEND_LAYOUT,
-        )
+        paper_bg = str(getattr(getattr(fig, "layout", None), "paper_bgcolor", "") or "").strip().lower()
+        is_light_bg = paper_bg in ("white", "#fff", "#ffffff", "rgb(255,255,255)")
+        if is_light_bg:
+            fig.update_layout(
+                height=height,
+                margin=dict(l=0, r=0, t=55, b=0),
+                font=dict(color="#111827"),
+                legend=COMMON_LIGHT_LEGEND_LAYOUT,
+            )
+        else:
+            fig.update_layout(
+                template="plotly_dark",
+                plot_bgcolor="black",
+                paper_bgcolor="black",
+                font=dict(color="#FFFFFF"),
+                height=height,
+                margin=dict(l=0, r=0, t=55, b=0),
+                legend=COMMON_LEGEND_LAYOUT,
+            )
 
     st.plotly_chart(
         fig,
         use_container_width=True,
+        theme=None,
         config={"scrollZoom": True, "displaylogo": False},
         key=chart_key,
     )

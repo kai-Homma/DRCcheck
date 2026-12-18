@@ -10,6 +10,8 @@ from config import (
     SMD_KEEPOUT_BL_MM,
     SMD_KEEPOUT_BR_MM,
 )
+from asc_parser import ensure_asc_parsed
+from geom_utils import iter_flat_polygons, transform_pads_geom
 
 # ==========================================
 # 部品配置ルール固有の規定値・判定定数
@@ -36,8 +38,14 @@ VCUT_CLEARANCE_CAP_H_MM = 10.0
 
 INTER_COMP_CLEARANCE_MM = 0.5
 SHIELD_PAIR_CLEARANCE_MM = 0.3
-from asc_parser import ensure_asc_parsed
-from geom_utils import transform_pads_geom
+
+# 部品外形ポリゴンの対象層（レジスト層 Level 21 は除外）
+COMPONENT_OUTLINE_LEVELS = (0, 1, 11)
+
+# 部品本体外側に独立配置された1ピンマーク等の補助図形を除外する判定定数
+OUTLINE_AUX_MARK_MAX_SIZE_MM = 1.5
+OUTLINE_AUX_MARK_MAX_AREA_RATIO = 0.25
+OUTLINE_AUX_MARK_TERM_MARGIN_MM = 0.05
 
 
 def _fmt(name, status, summary, errors=None, error_pts=None, details_df=None, error_pt_texts=None):
@@ -72,6 +80,47 @@ def _get_linestrings(geom):
                 lines.extend(list(g.geoms))
         return lines
     return []
+
+
+def _filter_external_aux_marks(merged_geom, terminals):
+    """
+    部品外形（Layer 0/1/11）の結合結果から、本体外側に分離配置された
+    1ピンマーク・極性マーク等の微小補助図形を除外する。
+    単一ポリゴン部品、本体面積比が大きい分割本体、または端子を内包・近接する
+    パッド外形は除外しない。
+    """
+    parts = iter_flat_polygons(merged_geom)
+    if len(parts) <= 1:
+        return merged_geom
+
+    max_area = max(p.area for p in parts)
+    if max_area <= 1e-6:
+        return merged_geom
+
+    term_pts = [Point(t['tx'], t['ty']) for t in (terminals or [])]
+    kept = []
+    for p in parts:
+        area = p.area
+        minx, miny, maxx, maxy = p.bounds
+        span = max(maxx - minx, maxy - miny)
+
+        is_small_aux = (
+            area < max_area
+            and area <= max_area * OUTLINE_AUX_MARK_MAX_AREA_RATIO
+            and span <= OUTLINE_AUX_MARK_MAX_SIZE_MM
+        )
+        if is_small_aux:
+            has_terminal = any(
+                p.distance(tp) <= OUTLINE_AUX_MARK_TERM_MARGIN_MM
+                for tp in term_pts
+            )
+            if not has_terminal:
+                continue
+        kept.append(p)
+
+    if not kept:
+        return merged_geom
+    return kept[0] if len(kept) == 1 else unary_union(kept)
 
 
 def _check_orthogonal_violation(poly, line, threshold):
@@ -127,7 +176,7 @@ def _build_placement_context(board):
         for p_type, _, p_level, coords in d_info.get('pieces', []):
             if p_type not in ('CLOSED', 'OPEN', 'CIRCLE', 'COPCLS'):
                 continue
-            if p_level not in (0, 1, 11, 21):
+            if p_level not in COMPONENT_OUTLINE_LEVELS:
                 continue
             mm_coords = [(c[0] * sc, c[1] * sc) for c in coords if len(c) >= 2]
             if p_type in ('CLOSED', 'COPCLS') and len(mm_coords) >= 3:
@@ -155,7 +204,10 @@ def _build_placement_context(board):
             if clean_polys:
                 merged = unary_union(clean_polys)
                 if not merged.is_empty:
-                    merged_outline = merged
+                    merged_outline = _filter_external_aux_marks(
+                        merged,
+                        p_def.get('terminals', []),
+                    )
         elif d_lines:
             merged_lines = unary_union(d_lines)
             if not merged_lines.is_empty:
@@ -284,8 +336,7 @@ def _build_placement_context(board):
 
     if entire_panel:
         min_x, min_y, max_x, max_y = entire_panel.bounds
-        raw_inf = [LineString([(vx, min_y - 10), (vx, max_y + 10)]) for vx in board.v_cuts] + \
-                  [LineString([(min_x - 10, hy), (max_x + 10, hy)]) for hy in board.h_cuts]
+        raw_inf = [LineString([(vx, min_y - 10), (vx, max_y + 10)]) for vx in board.v_cuts] +                   [LineString([(min_x - 10, hy), (max_x + 10, hy)]) for hy in board.h_cuts]
 
         raw_real_v, raw_real_h = [], []
         tol = 0.1
@@ -896,7 +947,7 @@ def check_component_outlines(board):
 
         if not ctx['decal_has_outline'].get(d_name, False):
             layer_str = "Top" if is_top else "Bottom"
-            errors.append(f"【{layer_str}面】{ref} ({d_name}): 部品面層(0, 1, 11, 21)に外形線(CLOSED/OPEN等)が定義されていません")
+            errors.append(f"【{layer_str}面】{ref} ({d_name}): 部品面層(0, 1, 11)に外形線(CLOSED/OPEN等)が定義されていません")
             error_pts.append((x, y))
 
     if errors:

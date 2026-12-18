@@ -1,15 +1,19 @@
 import streamlit as st
 import pandas as pd
 
-from config import DEFAULT_DATA_STORE_DIR, FACTORIES
+from config import DEFAULT_DATA_STORE_DIR, FACTORIES, DEFAULT_BOARD_CATEGORY
 from ui_components import (
     render_top_nav_header,
     format_category_tab_label,
+    render_tab_nav_bar,
     render_plotly_map,
     infer_fig_side,
     render_review_panel,
     render_drc_two_pane,
+    lru_cache_get,
+    lru_cache_set,
 )
+
 from history_manager import (
     HistoryManager,
     increment_revision,
@@ -17,6 +21,11 @@ from history_manager import (
 )
 from gerber_viewer import display_gerber_overlay_diff
 from assembly import display_assembly_dxf_tab
+
+# 履歴詳細画面専用のセッションLRUキャッシュ上限
+HIST_CACHE_MAX_CAT_FIGS = 6
+HIST_CACHE_MAX_STRUCTURED = 4
+HIST_CACHE_MAX_RAW_ZIP = 2
 
 st.set_page_config(layout="wide", page_title="DRCチェッカー - 履歴", initial_sidebar_state="collapsed")
 
@@ -275,7 +284,11 @@ if hasattr(st, "query_params"):
     st.query_params["job_id"] = selected_job_id
     st.session_state["_synced_url_jid"] = selected_job_id
 
-structured = hm.load_structured_data(selected_job_id)
+structured = lru_cache_get("_hist_structured_cache", selected_job_id)
+if structured is None:
+    structured = hm.load_structured_data(selected_job_id)
+    if structured is not None:
+        lru_cache_set("_hist_structured_cache", selected_job_id, structured, HIST_CACHE_MAX_STRUCTURED)
 if not structured:
     st.error("✖ 選択されたジョブの構造化データが見つかりませんでした。")
     if st.button("履歴一覧へ戻る"):
@@ -328,7 +341,7 @@ with st.container(border=True):
                 "next_revision": next_rev,
                 "operator": meta.get("operator", ""),
                 "layer_count": meta.get("layer_count", 2),
-                "board_category": meta.get("board_category", "制御系"),
+                "board_category": meta.get("board_category", DEFAULT_BOARD_CATEGORY),
                 "params": merged_params,
                 "prev_summary": summary,
                 "prev_files": prev_files_mock,
@@ -342,7 +355,11 @@ with st.container(border=True):
                 st.info("上部の「検査」ボタンを押すと再検査モードで開始できます。")
     with ac4:
         st.write("")
-        raw_dl = hm.get_raw_zip_bytes(selected_job_id)
+        raw_dl = lru_cache_get("_hist_raw_zip_cache", selected_job_id)
+        if raw_dl is None:
+            raw_dl = hm.get_raw_zip_bytes(selected_job_id)
+            if raw_dl is not None:
+                lru_cache_set("_hist_raw_zip_cache", selected_job_id, raw_dl, HIST_CACHE_MAX_RAW_ZIP)
         if raw_dl:
             dl_name, dl_bytes = raw_dl
             st.download_button(
@@ -358,6 +375,14 @@ with st.container(border=True):
             st.warning("この履歴データを完全に削除しますか？")
             if st.button("削除を実行", type="primary", key=f"del_{selected_job_id}"):
                 hm.delete_job(selected_job_id)
+                for _ck in ("_hist_structured_cache", "_hist_raw_zip_cache"):
+                    _c = st.session_state.get(_ck)
+                    if isinstance(_c, dict):
+                        _c.pop(selected_job_id, None)
+                _fc = st.session_state.get("_hist_cat_figs_cache")
+                if isinstance(_fc, dict):
+                    for _k in [k for k in list(_fc.keys()) if isinstance(k, tuple) and k[0] == selected_job_id]:
+                        _fc.pop(_k, None)
                 st.session_state.pop("active_job_id", None)
                 st.session_state.pop("_synced_url_jid", None)
                 st.session_state["hist_view_mode"] = "list"
@@ -410,12 +435,9 @@ if len(rev_history) >= 1:
                         st.rerun()
 
 # =========================================================
-# 保存済み Plotly 図面・エラーレビュー・ガーバー差分比較・実装図作成タブ
+# 保存済み Plotly 図面・エラーレビュー・ガーバー差分比較・実装図作成（選択タブのみ遅延描画）
 # =========================================================
-saved_figs = hm.load_plotly_figs(selected_job_id)
 drc_results = structured.get("drc_results", {})
-feedback_list = hm.get_job_feedback(selected_job_id)
-fb_lookup = {(fb["category"], fb["rule_name"], fb["error_index"]): fb for fb in feedback_list}
 
 cat_labels = {
     "outline": "外形チェック",
@@ -426,60 +448,81 @@ cat_labels = {
 }
 available_cats = [c for c in cat_labels if c in drc_results] or list(drc_results.keys())
 
-tab_titles = [
-    format_category_tab_label(cat_labels.get(c, c), drc_results.get(c))
+section_defs = [
+    (c, format_category_tab_label(cat_labels.get(c, c), drc_results.get(c)))
     for c in available_cats
-] + ["ガーバー差分比較", "実装図作成"]
+] + [
+    ("__diff__", "ガーバー差分比較"),
+    ("__assy__", "実装図作成"),
+]
+# 検査画面と共通のタブ風切替バー（選択中の1セクションのみ読み込み・描画）
+active_section = render_tab_nav_bar(
+    section_defs,
+    state_key=f"hist_active_section_{selected_job_id}",
+    btn_prefix=f"hist_sec_btn_{selected_job_id}",
+)
 
-all_tabs = st.tabs(tab_titles)
-sub_tabs = all_tabs[:-2]
-tab_diff = all_tabs[-2]
-tab_assy = all_tabs[-1]
-
-for tab_ui, cat_key in zip(sub_tabs, available_cats):
-    with tab_ui:
-        matched_fig_keys = [
-            k for k in saved_figs.keys() if k == cat_key or k.startswith(f"{cat_key}_")
-        ]
-        rules_in_cat = drc_results.get(cat_key, [])
-
-        if len(matched_fig_keys) >= 2:
-            fig_sides = [
-                infer_fig_side(saved_figs[fk], idx_f, len(matched_fig_keys))
-                for idx_f, fk in enumerate(matched_fig_keys)
-            ]
-            fig_tab_labels = [
-                f"{sd}面 マップ" if sd else f"マップ {idx_f + 1}"
-                for idx_f, sd in enumerate(fig_sides)
-            ]
-            fig_tabs = st.tabs(fig_tab_labels)
-            for idx_f, (f_tab, fk, fig_side) in enumerate(zip(fig_tabs, matched_fig_keys, fig_sides)):
-                with f_tab:
-                    render_drc_two_pane(
-                        lambda f_obj=saved_figs[fk], ck=f"hist_fig_{selected_job_id}_{fk}": render_plotly_map(
-                            f_obj, ck, apply_cad_dark_style=False
-                        ),
-                        lambda c_k=cat_key, r_c=rules_in_cat, sfx=f"s{idx_f}", sd=fig_side: _render_history_review_panel(
-                            c_k, r_c, fb_lookup, selected_job_id, panel_suffix=sfx, side=sd
-                        ),
-                    )
-        elif len(matched_fig_keys) == 1:
-            fk = matched_fig_keys[0]
-            render_drc_two_pane(
-                lambda f_obj=saved_figs[fk], ck=f"hist_fig_{selected_job_id}_{fk}": render_plotly_map(
-                    f_obj, ck, apply_cad_dark_style=False
-                ),
-                lambda c_k=cat_key, r_c=rules_in_cat: _render_history_review_panel(
-                    c_k, r_c, fb_lookup, selected_job_id, panel_suffix="main", side=None
-                ),
-            )
-        else:
-            _render_history_review_panel(
-                cat_key, rules_in_cat, fb_lookup, selected_job_id, panel_suffix="nofig", side=None
-            )
-
-with tab_diff:
+if active_section == "__diff__":
     display_gerber_overlay_diff(hm, selected_job_id, structured)
-
-with tab_assy:
+elif active_section == "__assy__":
     display_assembly_dxf_tab(hm, selected_job_id, structured)
+else:
+    cat_key = active_section
+    rules_in_cat = drc_results.get(cat_key, [])
+    feedback_list = hm.get_job_feedback(selected_job_id)
+    fb_lookup = {(fb["category"], fb["rule_name"], fb["error_index"]): fb for fb in feedback_list}
+
+    # 選択された1カテゴリの保存済みPlotly図面のみをオンデマンド展開し、セッションLRUキャッシュで再利用
+    cat_fig_cache_key = (selected_job_id, cat_key)
+    cat_figs = lru_cache_get("_hist_cat_figs_cache", cat_fig_cache_key)
+    if cat_figs is None:
+        with st.spinner(f"{cat_labels.get(cat_key, cat_key)} の図面データを読み込み中..."):
+            cat_figs = hm.load_plotly_figs(selected_job_id, category=cat_key)
+        lru_cache_set("_hist_cat_figs_cache", cat_fig_cache_key, cat_figs, HIST_CACHE_MAX_CAT_FIGS)
+
+    matched_fig_keys = list(cat_figs.keys())
+
+    if len(matched_fig_keys) >= 2:
+        fig_sides = [
+            infer_fig_side(cat_figs[fk], idx_f, len(matched_fig_keys))
+            for idx_f, fk in enumerate(matched_fig_keys)
+        ]
+        fig_tab_labels = [
+            f"{sd}面 マップ" if sd else f"マップ {idx_f + 1}"
+            for idx_f, sd in enumerate(fig_sides)
+        ]
+
+        side_items = [(str(idx_f), lbl_f) for idx_f, lbl_f in enumerate(fig_tab_labels)]
+        active_side_str = render_tab_nav_bar(
+            side_items,
+            state_key=f"hist_active_side_{selected_job_id}_{cat_key}",
+            btn_prefix=f"hist_side_btn_{selected_job_id}_{cat_key}",
+            default_key="0",
+            compact_left=True,
+        )
+        cur_side_idx = int(active_side_str) if active_side_str.isdigit() else 0
+
+        fk = matched_fig_keys[cur_side_idx]
+        fig_side = fig_sides[cur_side_idx]
+        render_drc_two_pane(
+            lambda f_obj=cat_figs[fk], ck=f"hist_fig_{selected_job_id}_{fk}": render_plotly_map(
+                f_obj, ck, apply_cad_dark_style=False
+            ),
+            lambda c_k=cat_key, r_c=rules_in_cat, sfx=f"s{cur_side_idx}", sd=fig_side: _render_history_review_panel(
+                c_k, r_c, fb_lookup, selected_job_id, panel_suffix=sfx, side=sd
+            ),
+        )
+    elif len(matched_fig_keys) == 1:
+        fk = matched_fig_keys[0]
+        render_drc_two_pane(
+            lambda f_obj=cat_figs[fk], ck=f"hist_fig_{selected_job_id}_{fk}": render_plotly_map(
+                f_obj, ck, apply_cad_dark_style=False
+            ),
+            lambda c_k=cat_key, r_c=rules_in_cat: _render_history_review_panel(
+                c_k, r_c, fb_lookup, selected_job_id, panel_suffix="main", side=None
+            ),
+        )
+    else:
+        _render_history_review_panel(
+            cat_key, rules_in_cat, fb_lookup, selected_job_id, panel_suffix="nofig", side=None
+        )

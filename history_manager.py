@@ -901,7 +901,29 @@ class HistoryManager:
         with gzip.open(path, "rt", encoding="utf-8") as gz:
             return json.load(gz)
 
-    def load_plotly_figs(self, job_id: str) -> Dict[str, Any]:
+    def list_plotly_fig_keys(self, job_id: str, category: Optional[str] = None) -> List[str]:
+        """保存済みPlotly図面のキー一覧をJSON展開なしで軽量取得する"""
+        job = self.get_job(job_id)
+        if not job:
+            return []
+        plots_dir = self.base_dir / job["job_relpath"] / "plots"
+        if not plots_dir.exists():
+            return []
+
+        keys: List[str] = []
+        for gz_file in sorted(plots_dir.glob("*.json.gz")):
+            key = gz_file.name[: -len(".json.gz")]
+            if category is not None and not (key == category or key.startswith(f"{category}_")):
+                continue
+            keys.append(key)
+        return keys
+
+    def load_plotly_figs(self, job_id: str, category: Optional[str] = None) -> Dict[str, Any]:
+        """
+        保存済みPlotly図面を読み込む。
+        - category=None: 全カテゴリの図面を読み込む（従来互換）
+        - category指定時: 対象カテゴリに一致する .json.gz のみを選択的に展開・復元する
+        """
         import plotly.io as pio
 
         job = self.get_job(job_id)
@@ -914,6 +936,8 @@ class HistoryManager:
         figs: Dict[str, Any] = {}
         for gz_file in sorted(plots_dir.glob("*.json.gz")):
             key = gz_file.name[: -len(".json.gz")]
+            if category is not None and not (key == category or key.startswith(f"{category}_")):
+                continue
             with gzip.open(gz_file, "rt", encoding="utf-8") as gz:
                 figs[key] = pio.from_json(gz.read())
         return figs

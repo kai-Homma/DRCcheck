@@ -8,6 +8,9 @@ from config import (
     NON_INSPECT_PART_TYPES,
     RCGMARK_PREFIX,
 )
+from asc_parser import ensure_asc_parsed
+from data_parser import parse_gerber_to_polygons
+from geom_utils import iter_flat_polygons, transform_pads_geom, effective_pads_angle
 
 # ==========================================
 # パターン検査ルール固有の規定値・判定定数
@@ -18,13 +21,15 @@ SMALL_2PIN_MAX_PIN_DIST_MM = 1.15
 PATTERN_RING_INNER_MM = 0.02
 PATTERN_RING_OUTER_MM = 0.05
 PATTERN_SOLID_PLANE_COVERAGE_RATIO = 0.85
+PATTERN_PAD_MIN_COPPER_OVERLAP_RATIO = 0.50
 
 PATTERN_SMALL_2PIN_MAX_BRANCHES = 2
 PATTERN_LARGE_2PIN_MAX_DIFF = 1
 PATTERN_TRACE_WIDTH_TOL_MM = 0.015
 
 PATTERN_TEARDROP_TAPER_MIN_MM = 0.01
-PATTERN_TEARDROP_MIN_WIDTH_RATIO = 0.8
+PATTERN_TEARDROP_MIN_WIDTH_RATIO = 0.65
+PATTERN_TEARDROP_WIDTH_TOL_MM = 0.015
 
 PATTERN_OUTLINE_FORBIDDEN_BUF_MM = 0.45
 PATTERN_VCUT_FORBIDDEN_BUF_MM = 0.95
@@ -33,9 +38,6 @@ PATTERN_WASTE_MIN_COPPER_RATIO = 0.3
 PATTERN_WASTE_MIN_SPLIT_REGIONS = 2
 PATTERN_ACID_TRAP_MIN_ANGLE_DEG = 60.0
 PATTERN_VIA_DEFAULT_RADIUS_MM = 0.45
-from asc_parser import ensure_asc_parsed
-from data_parser import parse_gerber_to_polygons
-from geom_utils import iter_flat_polygons, transform_pads_geom, effective_pads_angle
 
 
 def _get_cached_pattern_poly(board, side):
@@ -50,21 +52,52 @@ def _get_cached_pattern_poly(board, side):
     return poly
 
 
+def _build_local_pad_polygon(plen: float, pwid: float, is_rect: bool, is_oval: bool, pad_ori: float, offset: float = 0.0):
+    """
+    ローカル座標系のパッドポリゴン（角形・長丸・真円）を生成する。
+    """
+    if is_rect:
+        p_geom = box(-plen / 2.0, -pwid / 2.0, plen / 2.0, pwid / 2.0)
+    elif is_oval and abs(plen - pwid) > 0.02:
+        if plen >= pwid:
+            half_span = (plen - pwid) / 2.0
+            p_geom = LineString([(-half_span, 0.0), (half_span, 0.0)]).buffer(pwid / 2.0, resolution=16)
+        else:
+            half_span = (pwid - plen) / 2.0
+            p_geom = LineString([(0.0, -half_span), (0.0, half_span)]).buffer(plen / 2.0, resolution=16)
+    else:
+        radius = min(plen, pwid) / 2.0
+        p_geom = Point(0.0, 0.0).buffer(radius, resolution=16)
+
+    if abs(offset) > 1e-5:
+        p_geom = translate(p_geom, xoff=offset, yoff=0.0)
+    if abs(pad_ori) > 0.01:
+        p_geom = rotate(p_geom, pad_ori, origin=(0, 0), use_radians=False)
+    return p_geom
+
+
 def _extract_pads_for_pattern(board, layer_name):
     decal_defs = getattr(board, 'decal_pad_defs', {})
     pads = []
 
     for ref, comp in board.components.items():
-        is_top_comp = (comp.get('Layer', 'Top') == 'Top')
+        comp_layer = comp.get('Layer', 'Top')
+        is_top_comp = (comp_layer == 'Top')
+        is_mounted_side = (comp_layer == layer_name)
         d_name = comp.get('Decal', '')
         d_info = decal_defs.get(d_name, {})
 
-        is_th_comp = not d_info.get('is_smd', True)
-        if not is_th_comp and comp.get('Layer', 'Top') != layer_name:
-            continue
-
         base_ptype = comp.get('PartType', '').split('@')[0].upper()
         if base_ptype in NON_INSPECT_PART_TYPES or base_ptype.startswith(RCGMARK_PREFIX):
+            continue
+
+        has_strict_copper = (
+            'mounted_copper_pads' in d_info or 'opposite_copper_pads' in d_info
+        )
+
+        # 旧データ互換フォールバック判定
+        is_th_comp = not d_info.get('is_smd', True)
+        if not has_strict_copper and not is_th_comp and not is_mounted_side:
             continue
 
         cx = comp.get('X', 0.0)
@@ -72,13 +105,8 @@ def _extract_pads_for_pattern(board, layer_name):
         comp_ori = comp.get('Ori', 0.0)
 
         terms = d_info.get('terminals', [])
-        mask_pads = d_info.get('mask_pads', {})
-        copper_pads = d_info.get('copper_pads', {})
-        pad_dict = copper_pads if copper_pads else mask_pads
-        default_pad = pad_dict.get(
-            0,
-            list(pad_dict.values())[0] if pad_dict else {'length': 0.5, 'width': 0.45, 'ori': 0.0}
-        )
+        if not terms:
+            continue
 
         # 2ピン部品のサイズ判定 (1005以下 vs 1005より大きい2パッド部品)
         is_2pin = (len(terms) == 2)
@@ -89,72 +117,141 @@ def _extract_pads_for_pattern(board, layer_name):
             if any(sz in d_up for sz in SMALL_2PIN_DECAL_KEYWORDS) or pin_dist <= SMALL_2PIN_MAX_PIN_DIST_MM:
                 is_small_2pin = True
 
-        th_pins = d_info.get('th_pins', set())
+        if has_strict_copper:
+            side_copper_pads = (
+                d_info.get('mounted_copper_pads', {})
+                if is_mounted_side
+                else d_info.get('opposite_copper_pads', {})
+            )
+            defined_pad_pins = d_info.get('defined_pad_pins', set())
+            if not side_copper_pads:
+                continue
+        else:
+            mask_pads = d_info.get('mask_pads', {})
+            copper_pads = d_info.get('copper_pads', {})
+            pad_dict = copper_pads if copper_pads else mask_pads
+            default_pad = pad_dict.get(
+                0,
+                list(pad_dict.values())[0] if pad_dict else {'length': 0.5, 'width': 0.45, 'ori': 0.0}
+            )
+            th_pins = d_info.get('th_pins', set())
 
-        if terms:
-            for t_item in terms:
-                tx, ty, pin_num = t_item['tx'], t_item['ty'], t_item['pin']
+        for t_item in terms:
+            tx, ty, pin_num = t_item['tx'], t_item['ty'], t_item['pin']
 
+            if has_strict_copper:
+                # 個別PADスタック定義が存在するピンはPAD 0へフォールバックせず、そのピン定義を厳密に使用
+                if pin_num in defined_pad_pins:
+                    pdef = side_copper_pads.get(pin_num)
+                else:
+                    pdef = side_copper_pads.get(0)
+                if not pdef:
+                    continue
+            else:
                 is_th_pin = (pin_num in th_pins) or (0 in th_pins and pin_num not in pad_dict)
-                if not is_th_pin and comp.get('Layer', 'Top') != layer_name:
+                if not is_th_pin and not is_mounted_side:
+                    continue
+                pdef = pad_dict.get(pin_num, pad_dict.get(0, default_pad))
+
+            plen = float(pdef.get('length', pdef.get('h', 0.0)))
+            pwid = float(pdef.get('width', pdef.get('w', 0.0)))
+            # 対象面の銅箔サイズが0のピン（非スルー穴・片面ランドの裏側等）は除外
+            if plen <= 1e-5 or pwid <= 1e-5:
+                continue
+
+            pad_ori = float(pdef.get('ori', 0.0))
+            pad_offset = float(pdef.get('offset', 0.0))
+            shape_code = str(pdef.get('shape', '')).upper()
+
+            if shape_code:
+                is_rect = shape_code.startswith('S') or shape_code.startswith('RF')
+                is_oval = shape_code.startswith('OF') and abs(plen - pwid) > 0.02
+            else:
+                is_rect = abs(plen - pwid) > 0.05
+                is_oval = False
+
+            min_width = min(plen, pwid)
+            p_box = _build_local_pad_polygon(
+                plen=plen,
+                pwid=pwid,
+                is_rect=is_rect,
+                is_oval=is_oval,
+                pad_ori=pad_ori,
+                offset=pad_offset,
+            )
+            p_box = translate(p_box, xoff=tx, yoff=ty)
+
+            # PADS仕様: 部品角度で回転(Rotate) -> 裏面のみX軸反転(MirrorX) -> 平行移動(Translate)
+            p_box = transform_pads_geom(
+                p_box,
+                is_mirror=(not is_top_comp),
+                ori_deg=comp_ori,
+                ox=cx,
+                oy=cy,
+            )
+            if p_box is None or p_box.is_empty:
+                continue
+
+            abs_ori = effective_pads_angle(pad_ori + comp_ori, is_mirror=(not is_top_comp))
+            pads.append({
+                'ref': ref, 'pin': pin_num, 'poly': p_box,
+                'cx': p_box.centroid.x, 'cy': p_box.centroid.y,
+                'is_2pin': is_2pin, 'is_small_2pin': is_small_2pin,
+                'is_rect': is_rect, 'is_oval': is_oval, 'min_width': min_width,
+                'plen': plen, 'pwid': pwid,
+                'abs_ori': abs_ori
+            })
+
+    # VIA抽出（*VIA* 定義の実ランド径を使用、未定義時はデフォルト値へフォールバック）
+    vias = getattr(board, 'vias', None)
+    if vias is None and getattr(board, 'asc_raw_text', ''):
+        vias = ensure_asc_parsed(board).get('vias', [])
+
+    if vias:
+        for v_item in vias:
+            vx = float(v_item['x'])
+            vy = float(v_item['y'])
+            size_mm = v_item.get('top_size') if layer_name == 'Top' else v_item.get('bot_size')
+            if size_mm is None:
+                v_diameter = PATTERN_VIA_DEFAULT_RADIUS_MM * 2.0
+            else:
+                v_diameter = float(size_mm)
+                if v_diameter <= 1e-5:
+                    # 対象面に銅箔ランドが定義されていないVIAはスキップ
                     continue
 
-                pdef = pad_dict.get(pin_num, pad_dict.get(0, default_pad))
-                plen = float(pdef.get('length', pdef.get('h', 0.5)))
-                pwid = float(pdef.get('width', pdef.get('w', 0.45)))
-                pad_ori = float(pdef.get('ori', 0.0))
-                shape_code = pdef.get('shape', '')
+            v_shape = str(
+                (v_item.get('top_shape') if layer_name == 'Top' else v_item.get('bot_shape')) or 'R'
+            ).upper()
+            v_is_rect = v_shape.startswith('S')
+            v_radius = v_diameter / 2.0
+            if v_is_rect:
+                v_poly = box(vx - v_radius, vy - v_radius, vx + v_radius, vy + v_radius)
+            else:
+                v_poly = Point(vx, vy).buffer(v_radius, resolution=16)
 
-                if shape_code:
-                    is_rect = shape_code.startswith('S') or shape_code.startswith('RF')
-                else:
-                    is_rect = abs(plen - pwid) > 0.05
-
-                min_width = min(plen, pwid)
-                radius = min_width / 2.0
-
-                if is_rect:
-                    p_box = box(-plen / 2.0, -pwid / 2.0, plen / 2.0, pwid / 2.0)
-                else:
-                    p_box = Point(0, 0).buffer(radius, resolution=16)
-
-                if abs(pad_ori) > 0.01:
-                    p_box = rotate(p_box, pad_ori, origin=(0, 0), use_radians=False)
-
-                p_box = translate(p_box, xoff=tx, yoff=ty)
-
-                # PADS仕様: 部品角度で回転(Rotate) -> 裏面のみX軸反転(MirrorX) -> 平行移動(Translate)
-                p_box = transform_pads_geom(
-                    p_box,
-                    is_mirror=(not is_top_comp),
-                    ori_deg=comp_ori,
-                    ox=cx,
-                    oy=cy,
-                )
-
-                abs_ori = effective_pads_angle(pad_ori + comp_ori, is_mirror=(not is_top_comp))
-                pads.append({
-                    'ref': ref, 'pin': pin_num, 'poly': p_box,
-                    'cx': p_box.centroid.x, 'cy': p_box.centroid.y,
-                    'is_2pin': is_2pin, 'is_small_2pin': is_small_2pin,
-                    'is_rect': is_rect, 'min_width': min_width,
-                    'plen': plen, 'pwid': pwid,
-                    'abs_ori': abs_ori
-                })
-
-    via_list = getattr(board, 'via_coords', None)
-    if via_list is None and getattr(board, 'asc_raw_text', ''):
-        via_list = ensure_asc_parsed(board).get('via_coords', [])
-    for vx, vy in (via_list or []):
-        v_radius = PATTERN_VIA_DEFAULT_RADIUS_MM
-        v_poly = Point(vx, vy).buffer(v_radius, resolution=16)
-        pads.append({
-            'ref': 'VIA', 'pin': '-', 'poly': v_poly,
-            'cx': vx, 'cy': vy, 'is_2pin': False, 'is_small_2pin': False,
-            'is_rect': False, 'min_width': v_radius * 2,
-            'plen': v_radius * 2, 'pwid': v_radius * 2,
-            'abs_ori': 0.0
-        })
+            pads.append({
+                'ref': 'VIA', 'pin': '-', 'poly': v_poly,
+                'cx': vx, 'cy': vy, 'is_2pin': False, 'is_small_2pin': False,
+                'is_rect': v_is_rect, 'is_oval': False, 'min_width': v_diameter,
+                'plen': v_diameter, 'pwid': v_diameter,
+                'abs_ori': 0.0,
+                'via_name': v_item.get('name', ''),
+            })
+    else:
+        via_list = getattr(board, 'via_coords', None)
+        if via_list is None and getattr(board, 'asc_raw_text', ''):
+            via_list = ensure_asc_parsed(board).get('via_coords', [])
+        for vx, vy in (via_list or []):
+            v_radius = PATTERN_VIA_DEFAULT_RADIUS_MM
+            v_poly = Point(vx, vy).buffer(v_radius, resolution=16)
+            pads.append({
+                'ref': 'VIA', 'pin': '-', 'poly': v_poly,
+                'cx': vx, 'cy': vy, 'is_2pin': False, 'is_small_2pin': False,
+                'is_rect': False, 'is_oval': False, 'min_width': v_radius * 2,
+                'plen': v_radius * 2, 'pwid': v_radius * 2,
+                'abs_ori': 0.0
+            })
 
     return pads
 
@@ -195,6 +292,44 @@ def _extract_merged_ring_segments(hit_chunks, ring: LineString):
     return [g for g in getattr(merged, 'geoms', []) if g.geom_type == 'LineString']
 
 
+def _has_pad_copper_on_gerber(hit_chunks, pad_poly: Polygon) -> bool:
+    """
+    対象パッド位置に実銅箔ガーバー上の銅箔パッドが存在するかを検証する。
+    非スルー穴や銅箔なし位置決め穴が隣接パターンにかすって誤検知されるのを防ぐ。
+    """
+    pad_area = pad_poly.area
+    if pad_area <= 1e-6:
+        return False
+
+    inter_geoms = []
+    for ch in hit_chunks:
+        if not ch.intersects(pad_poly):
+            continue
+        inter = ch.intersection(pad_poly)
+        if not inter.is_empty:
+            inter_geoms.extend(iter_flat_polygons(inter))
+
+    if not inter_geoms:
+        return False
+
+    covered_area = unary_union(inter_geoms).area
+    return (covered_area / pad_area) >= PATTERN_PAD_MIN_COPPER_OVERLAP_RATIO
+
+
+def _measure_round_ring_width(seg: LineString, ring_len: float, pad_diameter: float) -> float:
+    """
+    丸形/長丸リング上の銅箔交差セグメントの実効幅を計測する。
+    弧長が全周の50%以上（半周超）の場合は弦長が「欠け側の隙間幅」へ反転するため、
+    ベタ・広幅接続としてパッド径以上の実効幅を返す。
+    """
+    if ring_len > 1e-6 and seg.length >= ring_len * 0.5:
+        return max(pad_diameter, seg.length)
+    pts = list(seg.coords)
+    if len(pts) < 2:
+        return 0.0
+    return math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+
+
 def _check_pattern_traces(board, layer_name):
     """
     パッド外周 +0.02mm（内ライン）と +0.05mm（外ライン）の2本の1D境界ラインのみを用いて
@@ -227,19 +362,23 @@ def _check_pattern_traces(board, layer_name):
         poly = p['poly']
         px, py = p['cx'], p['cy']
         is_rect = p['is_rect']
+        is_oval = p.get('is_oval', False)
         min_width = p['min_width']
         plen = p.get('plen', min_width)
         pwid = p.get('pwid', min_width)
         pad_radius = min_width / 2.0
 
-        if not is_rect:
+        if not is_rect and not is_oval:
             ring_in = Point(px, py).buffer(pad_radius + d_in, resolution=16).boundary
             ring_out = Point(px, py).buffer(pad_radius + d_out, resolution=16).boundary
+        elif is_oval:
+            ring_in = poly.buffer(d_in, resolution=16).boundary
+            ring_out = poly.buffer(d_out, resolution=16).boundary
         else:
             ring_in = poly.buffer(d_in, resolution=8).boundary
             ring_out = poly.buffer(d_out, resolution=8).boundary
 
-        # ring_in は ring_out のバウンディングボックス内に完全に収まるため1回のSTRtree検索で共用
+        # ring_in および poly は ring_out のバウンディングボックス内に完全に収まるため1回のSTRtree検索で共用
         hit_result = tree.query(ring_out)
         if len(hit_result) == 0:
             continue
@@ -250,6 +389,10 @@ def _check_pattern_traces(board, layer_name):
             hit_chunks = [chunks[i] for i in hit_result]
         else:
             hit_chunks = list(hit_result)
+
+        # 実銅箔ガーバー上にパッド銅箔が存在しない場合（非スルー穴・未形成ランド等）はスキップ
+        if not _has_pad_copper_on_gerber(hit_chunks, poly):
+            continue
 
         segs_in = [s for s in _extract_merged_ring_segments(hit_chunks, ring_in) if s.length >= 0.02]
         segs_out = [s for s in _extract_merged_ring_segments(hit_chunks, ring_out) if s.length >= 0.02]
@@ -339,18 +482,19 @@ def _check_pattern_traces(board, layer_name):
                     debug_wid.append(s_out.buffer(0.02, resolution=3))
                     break
 
-        # 3. ティアドロップチェック (丸形パッド, VIA, DIP)
+        # 3. ティアドロップチェック (丸形パッド, 長丸パッド, VIA, DIP)
         else:
             required_len = min_width * PATTERN_TEARDROP_MIN_WIDTH_RATIO
+            ring_in_len = ring_in.length
+            ring_out_len = ring_out.length
+
             for s_in, s_out in connected_branches:
-                pts_in = list(s_in.coords)
-                pts_out = list(s_out.coords)
-                width_02 = math.hypot(pts_in[-1][0] - pts_in[0][0], pts_in[-1][1] - pts_in[0][1])
-                width_05 = math.hypot(pts_out[-1][0] - pts_out[0][0], pts_out[-1][1] - pts_out[0][1])
+                width_02 = _measure_round_ring_width(s_in, ring_in_len, min_width)
+                width_05 = _measure_round_ring_width(s_out, ring_out_len, min_width)
 
                 if width_02 > 0.05:
                     has_teardrop = (width_02 - width_05) > PATTERN_TEARDROP_TAPER_MIN_MM
-                    is_thick_enough = width_02 >= required_len
+                    is_thick_enough = width_02 >= (required_len - PATTERN_TEARDROP_WIDTH_TOL_MM)
 
                     if not (has_teardrop or is_thick_enough):
                         errors_td.append(

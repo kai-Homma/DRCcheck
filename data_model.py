@@ -12,6 +12,7 @@ class BoardData:
     def __init__(self):
         # メタデータ
         self.multiplier = 1.0
+        self.max_layer = None
         self.offset_x = 0.0
         self.offset_y = 0.0
         self.panels_x = 1
@@ -45,6 +46,8 @@ class BoardData:
         self.vcut_dimension_items = []
         self.press_guide_dimension_items = []
         self.via_coords = []
+        self.via_defs = {}
+        self.vias = []
 
         # 部品・デカールデータ
         self.components = {}

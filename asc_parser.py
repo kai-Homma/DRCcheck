@@ -18,6 +18,7 @@ from config import (
     PADS_INCHES_MULTIPLIER,
     ASC_CANONICAL_ATTR_KEYS,
 )
+from geom_utils import transform_pads_point
 
 # ASC *LINES* 寸法線の種別判定キーワード
 VCUT_DIM_KEYWORDS = ("VCUT", "V-CUT", "V CUT")
@@ -27,8 +28,11 @@ PRESS_GUIDE_DIM_KEYWORDS = (
     "MACHINING GUIDE HOLE",
     "MACHINING GUIDE",
 )
-from geom_utils import transform_pads_point
 
+# *ROUTE* 行でVIA名と誤認しないための予約トークン
+_ROUTE_NON_VIA_TOKENS = frozenset({
+    "THERMAL", "TEARDROP", "CW", "CCW", "ARC", "REUSE", "P", "N", "T", "F",
+})
 
 _PIECE_TYPES = frozenset({
     "OPEN", "CLOSED", "CIRCLE",
@@ -160,6 +164,37 @@ def _resolve_decal_scale(d_info: Dict[str, Any], is_basic: bool, file_multiplier
     return 1.0
 
 
+def _parse_strict_copper_pad_line(parts: List[str], sc: float) -> Dict[str, Any]:
+    """
+    PADS ASC 公式フォーマットに基づき、銅箔層（Level -2 / 0）のパッド形状を厳密パースする。
+    * LEVEL SIZE SHAPE IDIA [CORNERRADIUS] [DRILL [PLATED]]
+    * LEVEL SIZE SHAPE FINORI FINLENGTH FINOFFSET [CORNERRADIUS] [DRILL [PLATED]]
+    """
+    size = float(parts[1]) * sc
+    raw_shape = parts[2].upper() if (len(parts) >= 3 and not _is_float(parts[2])) else "R"
+
+    if raw_shape in ("RF", "OF", "RC"):
+        fin_ori = float(parts[3]) if (len(parts) >= 4 and _is_float(parts[3])) else 0.0
+        length = float(parts[4]) * sc if (len(parts) >= 5 and _is_float(parts[4]) and float(parts[4]) > 0) else size
+        fin_offset = float(parts[5]) * sc if (len(parts) >= 6 and _is_float(parts[5])) else 0.0
+        shape_str = "OF" if raw_shape in ("OF", "RC") else "RF"
+    else:
+        fin_ori = 0.0
+        length = size
+        fin_offset = 0.0
+        shape_str = raw_shape
+
+    return {
+        "length": length,
+        "width": size,
+        "w": size,
+        "h": length,
+        "ori": fin_ori,
+        "offset": fin_offset,
+        "shape": shape_str,
+    }
+
+
 def _build_decal_pad_def(d_info: Dict[str, Any], sc: float) -> Dict[str, Any]:
     """
     rule_mask / rule_pattern / rule_silk / rule_placement が参照する
@@ -172,6 +207,9 @@ def _build_decal_pad_def(d_info: Dict[str, Any], sc: float) -> Dict[str, Any]:
 
     mask_pads: Dict[int, Dict[str, Any]] = {}
     copper_pads: Dict[int, Dict[str, Any]] = {}
+    mounted_copper_pads: Dict[int, Dict[str, Any]] = {}
+    opposite_copper_pads: Dict[int, Dict[str, Any]] = {}
+    defined_pad_pins = set()
     is_smd = True
     th_pins = set()
 
@@ -179,6 +217,8 @@ def _build_decal_pad_def(d_info: Dict[str, Any], sc: float) -> Dict[str, Any]:
         if not _is_int(pin_str):
             continue
         pin_num = int(pin_str)
+        defined_pad_pins.add(pin_num)
+
         for sl in s_lines:
             parts = sl.strip().split()
             if not parts:
@@ -187,6 +227,13 @@ def _build_decal_pad_def(d_info: Dict[str, Any], sc: float) -> Dict[str, Any]:
                 if float(parts[1]) > 0:
                     is_smd = False
                     th_pins.add(pin_num)
+
+            # パターン検査用の厳密な銅箔層分離（Level -2: 実装面 / Level 0: 反対面）
+            # サイズ0も含めて格納することで、個別PAD定義ピンがPAD 0へ誤フォールバックするのを防ぐ
+            if parts[0] == "-2" and len(parts) >= 2 and _is_float(parts[1]):
+                mounted_copper_pads[pin_num] = _parse_strict_copper_pad_line(parts, sc)
+            elif parts[0] == "0" and len(parts) >= 2 and _is_float(parts[1]):
+                opposite_copper_pads[pin_num] = _parse_strict_copper_pad_line(parts, sc)
 
             if parts[0] in _PAD_STACK_LEVELS and len(parts) >= 2 and _is_float(parts[1]):
                 size = float(parts[1]) * sc
@@ -232,6 +279,9 @@ def _build_decal_pad_def(d_info: Dict[str, Any], sc: float) -> Dict[str, Any]:
         "terminals": terms_out,
         "mask_pads": mask_pads,
         "copper_pads": copper_pads,
+        "mounted_copper_pads": mounted_copper_pads,
+        "opposite_copper_pads": opposite_copper_pads,
+        "defined_pad_pins": defined_pad_pins,
         "is_smd": is_smd,
         "th_pins": th_pins,
     }
@@ -248,6 +298,52 @@ def _parse_misc_kv_line(s: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+def _extract_route_via_name(parts: List[str], via_defs_upper: Dict[str, str]) -> Optional[str]:
+    """
+    *ROUTE* セクションの座標行から VIA 名を抽出する。
+    *REMARK* XLOC YLOC LAYER SEGMENTWIDTH FLAGS [ARCDIR/VIANAME] [TEARDROP ...]
+    """
+    # 1. 標準列位置 parts[5] が *VIA* 定義済みの名前と一致する場合（"VIA"文字列を含まない名前にも対応）
+    if (
+        len(parts) >= 6
+        and _is_int(parts[2])
+        and _is_float(parts[3])
+        and _is_int(parts[4])
+    ):
+        cand_up = parts[5].upper()
+        if cand_up in via_defs_upper:
+            return via_defs_upper[cand_up]
+        if cand_up not in _ROUTE_NON_VIA_TOKENS and "VIA" in cand_up:
+            return parts[5]
+
+    # 2. フォールバック: 任意のトークンが既知の *VIA* 定義名または "VIA" を含むトークンである場合
+    for tok in parts[2:]:
+        tok_up = tok.upper()
+        if tok_up in _ROUTE_NON_VIA_TOKENS or _is_float(tok):
+            continue
+        if tok_up in via_defs_upper:
+            return via_defs_upper[tok_up]
+        if "VIA" in tok_up:
+            return tok
+
+    return None
+
+
+def _build_via_record(vx: float, vy: float, via_name: str, via_defs: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    vdef = via_defs.get(via_name)
+    return {
+        "x": vx,
+        "y": vy,
+        "name": via_name,
+        "top_size": vdef["top_size"] if vdef else None,
+        "bot_size": vdef["bot_size"] if vdef else None,
+        "inner_size": vdef["inner_size"] if vdef else None,
+        "drill": vdef["drill"] if vdef else None,
+        "top_shape": vdef["top_shape"] if vdef else "R",
+        "bot_shape": vdef["bot_shape"] if vdef else "R",
+    }
+
+
 def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
     """
     PADS ASC テキストを単一パスで解析し、システム全体で共用する構造化辞書を返す。
@@ -256,6 +352,7 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
         return {
             "multiplier": 1.0,
             "is_basic": False,
+            "max_layer": None,
             "raw_text": "",
             "all_dims": [],
             "vcut_dimension_items": [],
@@ -270,6 +367,8 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
             "misc_attrs": {},
             "silk_texts": [],
             "via_coords": [],
+            "via_defs": {},
+            "vias": [],
         }
 
     lines = asc_content.splitlines()
@@ -300,8 +399,14 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
                 vcut_text_count += 1
 
     section = ""
+    max_layer: Optional[int] = None
     all_dims: List[Dict[str, Any]] = []
     cur_dim: Optional[Dict[str, Any]] = None
+
+    via_defs: Dict[str, Dict[str, Any]] = {}
+    via_defs_upper: Dict[str, str] = {}
+    cur_via: Optional[str] = None
+    via_stack_rem: Optional[int] = None
 
     raw_decals: Dict[str, Dict[str, Any]] = {}
     cur_decal: Optional[str] = None
@@ -321,8 +426,9 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
     cur_misc_part: Optional[str] = None
     in_attr_brace = False
 
-    via_coords_set = set()
+    via_xy_to_idx: Dict[Tuple[float, float], int] = {}
     via_coords: List[Tuple[float, float]] = []
+    vias: List[Dict[str, Any]] = []
 
     def _flush_piece():
         nonlocal reading_piece
@@ -355,6 +461,8 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
                 _flush_piece()
                 _flush_dim()
                 section = first_tok
+                cur_via = None
+                via_stack_rem = None
                 cur_decal = None
                 cur_pad_pin = None
                 pad_stack_rem = None
@@ -394,6 +502,69 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
                             components[cur_misc_part].setdefault("Attributes", {})[canon_k] = raw_v
                 i += 1
                 continue
+
+        # -----------------------------------------------------
+        # *PCB* セクション（基板全般設定：MAXIMUMLAYER 等）
+        # -----------------------------------------------------
+        if section == "*PCB*":
+            parts = s.split()
+            if len(parts) >= 2 and parts[0].upper() == "MAXIMUMLAYER" and _is_int(parts[1]):
+                val_layer = int(parts[1])
+                if val_layer > 0:
+                    max_layer = val_layer
+            i += 1
+            continue
+
+        # -----------------------------------------------------
+        # *VIA* セクション（VIA定義：ドリル径・層別ランド径）
+        # -----------------------------------------------------
+        if section == "*VIA*":
+            parts = s.split()
+            if cur_via is not None and len(parts) >= 2 and _is_int(parts[0]) and _is_float(parts[1]):
+                lvl = int(parts[0])
+                sz_mm = float(parts[1]) * multiplier
+                shp = parts[2].upper() if (len(parts) >= 3 and not _is_float(parts[2])) else "R"
+                vdef = via_defs[cur_via]
+                if lvl in (-2, 1):
+                    vdef["top_size"] = sz_mm
+                    vdef["top_shape"] = shp
+                elif lvl == -1:
+                    vdef["inner_size"] = sz_mm
+                elif lvl == 0:
+                    vdef["bot_size"] = sz_mm
+                    vdef["bot_shape"] = shp
+
+                if via_stack_rem is not None:
+                    via_stack_rem -= 1
+                    if via_stack_rem <= 0:
+                        cur_via = None
+                        via_stack_rem = None
+                i += 1
+                continue
+
+            if len(parts) >= 3 and not _is_int(parts[0]) and _is_float(parts[1]) and _is_int(parts[2]):
+                cur_via = parts[0]
+                via_stack_rem = int(parts[2])
+                via_defs[cur_via] = {
+                    "name": cur_via,
+                    "drill": float(parts[1]) * multiplier,
+                    "top_size": 0.0,
+                    "inner_size": 0.0,
+                    "bot_size": 0.0,
+                    "top_shape": "R",
+                    "bot_shape": "R",
+                }
+                via_defs_upper[cur_via.upper()] = cur_via
+                if via_stack_rem <= 0:
+                    cur_via = None
+                    via_stack_rem = None
+                i += 1
+                continue
+
+            cur_via = None
+            via_stack_rem = None
+            i += 1
+            continue
 
         # -----------------------------------------------------
         # *LINES* セクション（寸法線・Vカット・プレスガイド注記）
@@ -707,18 +878,24 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
             continue
 
         # -----------------------------------------------------
-        # *ROUTE* セクション（VIA座標抽出）
+        # *ROUTE* セクション（VIA座標・VIA名・実ランド径抽出）
         # -----------------------------------------------------
         if section == "*ROUTE*":
-            if "VIA" in s.upper():
-                parts = s.split()
-                if len(parts) >= 3 and _is_float(parts[0]) and _is_float(parts[1]):
+            parts = s.split()
+            if len(parts) >= 3 and _is_float(parts[0]) and _is_float(parts[1]):
+                via_name = _extract_route_via_name(parts, via_defs_upper)
+                if via_name is not None:
                     vx = float(parts[0]) * multiplier
                     vy = float(parts[1]) * multiplier
                     key_xy = (round(vx, 3), round(vy, 3))
-                    if key_xy not in via_coords_set:
-                        via_coords_set.add(key_xy)
+                    if key_xy not in via_xy_to_idx:
+                        via_xy_to_idx[key_xy] = len(vias)
                         via_coords.append((vx, vy))
+                        vias.append(_build_via_record(vx, vy, via_name, via_defs))
+                    else:
+                        exist_idx = via_xy_to_idx[key_xy]
+                        if vias[exist_idx]["top_size"] is None and via_name in via_defs:
+                            vias[exist_idx] = _build_via_record(vx, vy, via_name, via_defs)
             i += 1
             continue
 
@@ -726,6 +903,14 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
 
     _flush_piece()
     _flush_dim()
+
+    # *VIA* が *ROUTE* より後ろに出現する例外ファイルにも対応できるよう再解決
+    if via_defs and vias:
+        for idx_v, v_item in enumerate(vias):
+            if v_item["top_size"] is None:
+                canon_name = via_defs_upper.get(str(v_item.get("name", "")).upper())
+                if canon_name:
+                    vias[idx_v] = _build_via_record(v_item["x"], v_item["y"], canon_name, via_defs)
 
     # 未配置部品のクリーンアップ
     for k in [k for k, v in components.items() if "X" not in v]:
@@ -782,6 +967,7 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
     return {
         "multiplier": multiplier,
         "is_basic": is_basic,
+        "max_layer": max_layer,
         "raw_text": asc_content,
         "all_dims": all_dims,
         "vcut_dimension_items": vcut_dimension_items,
@@ -796,6 +982,8 @@ def parse_pads_asc_text(asc_content: str) -> Dict[str, Any]:
         "misc_attrs": misc_attrs,
         "silk_texts": silk_texts,
         "via_coords": via_coords,
+        "via_defs": via_defs,
+        "vias": vias,
     }
 
 
@@ -807,6 +995,7 @@ def apply_asc_to_board(asc_content: str, board: Any) -> Dict[str, Any]:
     board.asc_raw_text = asc_content or ""
     board.asc_parsed = parsed
     board.multiplier = parsed["multiplier"]
+    board.max_layer = parsed.get("max_layer")
     board.vcut_dimension_items = parsed["vcut_dimension_items"]
     board.press_guide_dimension_items = parsed["press_guide_dimension_items"]
     board.decal_pad_defs = parsed["decal_pad_defs"]
@@ -814,6 +1003,8 @@ def apply_asc_to_board(asc_content: str, board: Any) -> Dict[str, Any]:
     board.components = parsed["components"]
     board.silk_texts = parsed["silk_texts"]
     board.via_coords = parsed["via_coords"]
+    board.via_defs = parsed["via_defs"]
+    board.vias = parsed["vias"]
     return parsed
 
 
@@ -830,4 +1021,10 @@ def ensure_asc_parsed(board: Any) -> Dict[str, Any]:
     board.asc_parsed = parsed
     if not getattr(board, "via_coords", None):
         board.via_coords = parsed["via_coords"]
+    if not getattr(board, "via_defs", None):
+        board.via_defs = parsed["via_defs"]
+    if not getattr(board, "vias", None):
+        board.vias = parsed["vias"]
+    if getattr(board, "max_layer", None) is None:
+        board.max_layer = parsed.get("max_layer")
     return parsed

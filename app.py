@@ -2,6 +2,7 @@ import re
 import uuid
 from pathlib import Path
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 
 from data_parser import build_board_data
@@ -41,6 +42,7 @@ from config import (
 from ui_components import (
     render_top_nav_header,
     format_category_tab_label,
+    render_tab_nav_bar,
 )
 from history_manager import (
     HistoryManager,
@@ -78,6 +80,145 @@ def _match_layer_token(stem: str, tokens: list[str]) -> bool:
     return False
 
 
+# 旧バージョンの基板種別表記から現行プルダウン選択肢への互換マッピング
+_LEGACY_BOARD_CATEGORY_MAP = {
+    "制御系": "制御",
+}
+
+
+def _normalize_board_category(raw_cat: str) -> str:
+    """履歴・再検査で引き継いだ基板種別を現行選択肢へ正規化する。"""
+    val = str(raw_cat or "").strip()
+    if not val:
+        return DEFAULT_BOARD_CATEGORY
+    if val in BOARD_CATEGORY_OPTIONS:
+        return val
+    mapped = _LEGACY_BOARD_CATEGORY_MAP.get(val)
+    if mapped and mapped in BOARD_CATEGORY_OPTIONS:
+        return mapped
+    return "その他" if "その他" in BOARD_CATEGORY_OPTIONS else DEFAULT_BOARD_CATEGORY
+
+
+def _detect_layer_count(board_data, files_snap: dict, pt_layers: dict, recheck_ctx: dict | None) -> tuple[int, str]:
+    """
+    基板層数を自動検出する。
+    優先順位:
+      1. ASCファイル (*PCB* MAXIMUMLAYER)
+      2. 投入・流用されたパターン層ファイル群 (pt番号 / inner_pt* / 表裏パターン)
+      3. ベース機種の登録層数 (改訂版・流用時)
+      4. 規定デフォルト層数 (DEFAULT_LAYER_COUNT)
+    """
+    asc_max_layer = getattr(board_data, "max_layer", None)
+    if asc_max_layer is None and getattr(board_data, "asc_parsed", None):
+        asc_max_layer = board_data.asc_parsed.get("max_layer")
+    if isinstance(asc_max_layer, int) and asc_max_layer > 0:
+        return asc_max_layer, "ASC (MAXIMUMLAYER)"
+
+    max_pt_num = max(pt_layers.keys()) if pt_layers else 0
+    inner_nums = []
+    for k, v in (files_snap or {}).items():
+        if k.startswith("inner_pt") and v is not None:
+            m_num = re.search(r"(\d+)$", k)
+            if m_num:
+                inner_nums.append(int(m_num.group(1)))
+
+    has_top_pt = bool((files_snap or {}).get("top_pattern"))
+    has_bot_pt = bool((files_snap or {}).get("bot_pattern"))
+
+    if inner_nums:
+        slot_layers = max(max(inner_nums) + 1, len(inner_nums) + 2)
+    elif has_top_pt and has_bot_pt:
+        slot_layers = 2
+    elif has_top_pt or has_bot_pt:
+        slot_layers = 1
+    else:
+        slot_layers = 0
+
+    inferred_from_files = max(max_pt_num, slot_layers)
+    if inferred_from_files > 0:
+        src_label = "パターンファイル名" if max_pt_num >= slot_layers and max_pt_num > 0 else "パターン層構成"
+        return inferred_from_files, src_label
+
+    if recheck_ctx and recheck_ctx.get("layer_count"):
+        return int(recheck_ctx["layer_count"]), "ベース機種設定"
+
+    return int(DEFAULT_LAYER_COUNT), "初期値"
+
+
+def _has_asc_ready() -> bool:
+    """検査開始ボタン押下時点で、新規投入またはベース流用のASCファイルが存在するか判定する。"""
+    up_list = st.session_state.get("insp_file_uploader") or []
+    if any(str(getattr(f, "name", "")).lower().endswith(".asc") for f in up_list):
+        return True
+    rc = st.session_state.get("recheck_context") or {}
+    if (rc.get("prev_files") or {}).get("asc") is not None:
+        return True
+    return False
+
+
+def _on_start_inspection() -> None:
+    """「▶ 検査開始」ボタンの on_click コールバック。expander 描画前に状態更新して即時折りたたみを実現する。"""
+    run_id = uuid.uuid4().hex[:8]
+    has_asc = _has_asc_ready()
+    was_expanded = bool(st.session_state.get("_prev_settings_expanded", True))
+    st.session_state["trigger_new_run"] = True
+    st.session_state["_has_asc_for_run"] = has_asc
+    st.session_state["insp_run_id"] = run_id
+    st.session_state["draft_reviews"] = {}
+    st.session_state["_insp_review_ver"] = 0
+    st.session_state.pop("inspection_cache", None)
+    st.session_state.pop("saved_job_id", None)
+    # 前回 expanded=True -> 今回 expanded=False の遷移は Streamlit 標準動作で閉じるため JS は実行しない。
+    # 前回すでに expanded=False でユーザーが手動再展開していた場合のみ DOM 側で閉じる。
+    if has_asc and not was_expanded:
+        st.session_state["_collapse_expander_run_id"] = run_id
+    else:
+        st.session_state.pop("_collapse_expander_run_id", None)
+
+
+def _collapse_settings_expander_if_open(run_id: str) -> None:
+    """
+    2回目以降の再検査（手動で設定枠を開き直した直後）でも確実に折りたたまれるよう、
+    aria-expanded と展開ボディの実表示高さで「本当に開いている」場合のみ summary をクリックして閉じる。
+    ※ Streamlit の <details> は閉じた状態でも open 属性が残る版があるため details.open は使用しない。
+    """
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(run_id or ""))
+    components.html(
+        f"""
+        <script>
+        (function() {{
+          // run_id: {safe_id}
+          try {{
+            const doc = window.parent.document;
+            const collapse = () => {{
+              const expanders = doc.querySelectorAll('[data-testid="stExpander"]');
+              for (const exp of expanders) {{
+                const summary = exp.querySelector('summary');
+                if (summary && summary.textContent && summary.textContent.includes('検査データ・条件設定')) {{
+                  const ariaExpanded = summary.getAttribute('aria-expanded');
+                  const detailsBody = exp.querySelector('[data-testid="stExpanderDetails"]');
+                  if (ariaExpanded === 'false') {{
+                    break;
+                  }}
+                  const isOpen = detailsBody
+                    ? detailsBody.getBoundingClientRect().height > 0
+                    : ariaExpanded === 'true';
+                  if (isOpen) {{
+                    summary.click();
+                  }}
+                  break;
+                }}
+              }}
+            }};
+            window.requestAnimationFrame(() => window.setTimeout(collapse, 80));
+          }} catch (e) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
+    )
+
+
 # =========================================================
 # ベース機種選択（新規 / 過去機種から改訂版・流用）＆ 検査データ・条件設定
 # =========================================================
@@ -101,9 +242,14 @@ if incoming_ctx and incoming_ctx.get("parent_job_id"):
         st.session_state["insp_base_mode"] = incoming_ctx.get("mode", "revision")
         st.session_state["_synced_base_jid"] = inc_jid
 
-is_running_or_cached = bool(st.session_state.get("trigger_new_run")) or ("inspection_cache" in st.session_state)
+is_running_or_cached = (
+    bool(st.session_state.get("trigger_new_run") and st.session_state.get("_has_asc_for_run"))
+    or ("inspection_cache" in st.session_state)
+)
+settings_expanded = not is_running_or_cached
+st.session_state["_prev_settings_expanded"] = settings_expanded
 
-with st.expander("検査データ・条件設定", expanded=(not is_running_or_cached)):
+with st.expander("検査データ・条件設定", expanded=settings_expanded):
     board_opts = ["NONE"] + avail_board_codes
     if st.session_state.get("insp_base_board") not in board_opts:
         st.session_state["insp_base_board"] = "NONE"
@@ -211,6 +357,7 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
             "設計データ群（.asc / .pho / .gbr / .drl 等をまとめてドラッグ＆ドロップ）",
             type=UPLOAD_ALLOWED_EXTENSIONS,
             accept_multiple_files=True,
+            key="insp_file_uploader",
         )
 
     with cfg_right:
@@ -227,14 +374,12 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
         with p_c4:
             factory = st.radio("製造工場", factory_list, index=factory_idx, horizontal=True, key=f"inp_fac_{ctx_sig}")
             st.write("")
-            start_clicked = st.button("▶ 検査開始", type="primary", use_container_width=True)
-            if start_clicked:
-                st.session_state["trigger_new_run"] = True
-                st.session_state["insp_run_id"] = uuid.uuid4().hex[:8]
-                st.session_state["draft_reviews"] = {}
-                st.session_state["_insp_review_ver"] = 0
-                st.session_state.pop("inspection_cache", None)
-                st.session_state.pop("saved_job_id", None)
+            st.button(
+                "▶ 検査開始",
+                type="primary",
+                use_container_width=True,
+                on_click=_on_start_inspection,
+            )
 
     # ファイル自動振り分け（stem末尾・区切り文字判定で mm1dm 等の派生図面誤認識を防止）
     slot_files = {
@@ -300,8 +445,6 @@ with st.expander("検査データ・条件設定", expanded=(not is_running_or_c
             if slot_files.get(slot_key) is None:
                 slot_files[slot_key] = prev_f
                 inherited_slots.add(slot_key)
-
-    detected_layer_count = max(pt_layers.keys()) if pt_layers else int((recheck_ctx or {}).get("layer_count", 2))
 
     if any(slot_files.values()):
         label_defs = [
@@ -399,32 +542,22 @@ def _compute_overall_stats(results_by_cat: dict):
     }
 
 
-def _build_dynamic_tab_labels(results_by_cat: dict) -> list:
+def _build_dynamic_tab_items(results_by_cat: dict) -> list[tuple[str, str]]:
     overall_st = _compute_overall_stats(results_by_cat)["overall_status"]
     confirm_badge = "🟢" if overall_st == "PASS" else "🔴"
     return [
-        "抽出データ確認",
-        format_category_tab_label("外形チェック", results_by_cat.get("outline")),
-        format_category_tab_label("部品配置チェック", results_by_cat.get("placement")),
-        format_category_tab_label("シルクチェック", results_by_cat.get("silk")),
-        format_category_tab_label("メタルマスクチェック", results_by_cat.get("mask")),
-        format_category_tab_label("パターンチェック", results_by_cat.get("pattern")),
-        "ガーバービューワー",
-        f"結果確認・保存 {confirm_badge}",
+        ("data", "抽出データ確認"),
+        ("outline", format_category_tab_label("外形チェック", results_by_cat.get("outline"))),
+        ("placement", format_category_tab_label("部品配置チェック", results_by_cat.get("placement"))),
+        ("silk", format_category_tab_label("シルクチェック", results_by_cat.get("silk"))),
+        ("mask", format_category_tab_label("メタルマスクチェック", results_by_cat.get("mask"))),
+        ("pattern", format_category_tab_label("パターンチェック", results_by_cat.get("pattern"))),
+        ("gerber", "ガーバービューワー"),
+        ("confirm", f"結果確認・保存 {confirm_badge}"),
     ]
 
 
 def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: bool = True):
-    stats_info = _compute_overall_stats(cache_bundle["results_by_cat"])
-    st.subheader("カテゴリ別 検査結果サマリー")
-    st.dataframe(pd.DataFrame(stats_info["summary_rows"]), use_container_width=True, hide_index=True)
-
-    failed_rule_details = stats_info["failed_rule_details"]
-    if failed_rule_details:
-        with st.expander(f"🔴 NG（FAIL）となったルール一覧（{len(failed_rule_details)} ルール）", expanded=True):
-            st.dataframe(pd.DataFrame(failed_rule_details), use_container_width=True, hide_index=True)
-
-    st.markdown("---")
     st.subheader("検査結果の保存・社内共有（バージョン登録）")
 
     saved_jid = st.session_state.get("saved_job_id")
@@ -441,105 +574,124 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: b
                     if st.button("保存した履歴画面を開く", type="primary", use_container_width=True):
                         st.session_state["jump_to_job_id"] = saved_jid
                         st.switch_page("pages/1_history.py")
-        return
-
-    active_ctx = st.session_state.get("recheck_context")
-    is_reuse = bool(active_ctx and active_ctx.get("mode") == "reuse")
-    files_snap = cache_bundle["files_snapshot"]
-    inh_slots = set(cache_bundle.get("inherited_slots") or set())
-
-    if active_ctx and is_reuse:
-        new_only_files = {k: v for k, v in files_snap.items() if k not in inh_slots}
-        new_inferred = infer_board_code_from_files(new_only_files) if new_only_files else "UNKNOWN_BOARD"
-        inferred_code = new_inferred if new_inferred != "UNKNOWN_BOARD" else f"{active_ctx['board_code']}_NEW"
-        default_rev = "Rev.1"
-        default_note = f"{active_ctx['board_code']} ({active_ctx['prev_revision']}) からの流用"
-    elif active_ctx:
-        inferred_code = active_ctx["board_code"]
-        default_rev = active_ctx["next_revision"]
-        default_note = f"{active_ctx['prev_revision']}からの修正確認"
     else:
-        inferred_code = infer_board_code_from_files(files_snap)
-        default_rev = "Rev.1"
-        default_note = ""
+        active_ctx = st.session_state.get("recheck_context")
+        is_reuse = bool(active_ctx and active_ctx.get("mode") == "reuse")
+        files_snap = cache_bundle["files_snapshot"]
+        inh_slots = set(cache_bundle.get("inherited_slots") or set())
 
-    default_oper = (
-        (active_ctx or {}).get("operator")
-        or st.session_state.get("last_operator_name", "")
-    )
-    layer_opts = LAYER_COUNT_OPTIONS
-    def_layer = int(
-        (active_ctx or {}).get("layer_count")
-        or cache_bundle.get("detected_layer_count", DEFAULT_LAYER_COUNT)
-    )
-    layer_idx = layer_opts.index(def_layer) if def_layer in layer_opts else 1
+        if active_ctx and is_reuse:
+            new_only_files = {k: v for k, v in files_snap.items() if k not in inh_slots}
+            new_inferred = infer_board_code_from_files(new_only_files) if new_only_files else "UNKNOWN_BOARD"
+            inferred_code = new_inferred if new_inferred != "UNKNOWN_BOARD" else f"{active_ctx['board_code']}_NEW"
+            default_rev = "Rev.1"
+            default_note = f"{active_ctx['board_code']} ({active_ctx['prev_revision']}) からの流用"
+        elif active_ctx:
+            inferred_code = active_ctx["board_code"]
+            default_rev = active_ctx["next_revision"]
+            default_note = f"{active_ctx['prev_revision']}からの修正確認"
+        else:
+            inferred_code = infer_board_code_from_files(files_snap)
+            default_rev = "Rev.1"
+            default_note = ""
 
-    cat_opts = BOARD_CATEGORY_OPTIONS
-    def_cat = (active_ctx or {}).get("board_category", DEFAULT_BOARD_CATEGORY)
-    cat_idx = cat_opts.index(def_cat) if def_cat in cat_opts else 0
-
-    missing_important = []
-    if not files_snap.get("outline"):
-        missing_important.append("外形ガーバー (ol)")
-    if not files_snap.get("top_pattern") and not files_snap.get("bot_pattern"):
-        missing_important.append("パターンガーバー (pt1/pt2等)")
-    if missing_important:
-        st.warning(
-            f"未選択のデータがあります（{', '.join(missing_important)}）。"
-            "設定漏れでないか確認したうえで保存してください。"
+        default_oper = (
+            (active_ctx or {}).get("operator")
+            or st.session_state.get("last_operator_name", "")
         )
 
-    with st.form("save_drc_result_form"):
-        fc1, fc2, fc3, fc4, fc5 = st.columns([2.0, 1.0, 1.5, 1.0, 1.5])
-        with fc1:
-            in_board_code = st.text_input("基板型番 *", value=inferred_code)
-        with fc2:
-            in_revision = st.text_input("バージョン (Rev) *", value=default_rev)
-        with fc3:
-            in_operator = st.text_input("担当者名 *", value=default_oper, placeholder="例: 田中")
-        with fc4:
-            in_layers = st.selectbox("層数", layer_opts, index=layer_idx)
-        with fc5:
-            in_category = st.selectbox("基板種別", cat_opts, index=cat_idx)
+        # 層数: ASC MAXIMUMLAYER → パターン層ファイル → ベース機種 → デフォルトの順で自動検出
+        def_layer = int(
+            cache_bundle.get("detected_layer_count")
+            or (active_ctx or {}).get("layer_count")
+            or DEFAULT_LAYER_COUNT
+        )
+        layer_source = cache_bundle.get("detected_layer_source", "")
+        layer_opts = sorted(set(LAYER_COUNT_OPTIONS) | {def_layer})
+        layer_idx = layer_opts.index(def_layer)
 
-        in_note = st.text_input(
-            "検査メモ・変更点（任意）",
-            value=default_note,
-            placeholder="例: 初回DRC / CN1周辺のティアドロップ・Vカット離隔を修正",
+        cat_opts = list(BOARD_CATEGORY_OPTIONS)
+        def_cat = _normalize_board_category((active_ctx or {}).get("board_category", DEFAULT_BOARD_CATEGORY))
+        cat_idx = cat_opts.index(def_cat) if def_cat in cat_opts else 0
+
+        missing_important = []
+        if not files_snap.get("outline"):
+            missing_important.append("外形ガーバー (ol)")
+        if not files_snap.get("top_pattern") and not files_snap.get("bot_pattern"):
+            missing_important.append("パターンガーバー (pt1/pt2等)")
+        if missing_important:
+            st.warning(
+                f"未選択のデータがあります（{', '.join(missing_important)}）。"
+                "設定漏れでないか確認したうえで保存してください。"
+            )
+
+        run_id = st.session_state.get("insp_run_id", "cur")
+        layer_help = (
+            f"自動検出元: {layer_source}（必要に応じて手動変更可能）"
+            if layer_source else "ASCおよびパターン層から自動検出（必要に応じて手動変更可能）"
         )
 
-        submitted = st.form_submit_button(
-            "この内容でデータベースに保存・共有URLを発行",
-            type="primary",
-            use_container_width=True,
-        )
+        with st.form(f"save_drc_result_form_{run_id}"):
+            fc1, fc2, fc3, fc4, fc5 = st.columns([2.0, 1.0, 1.5, 1.0, 1.5])
+            with fc1:
+                in_board_code = st.text_input("基板型番 *", value=inferred_code)
+            with fc2:
+                in_revision = st.text_input("バージョン (Rev) *", value=default_rev)
+            with fc3:
+                in_operator = st.text_input("担当者名 *", value=default_oper, placeholder="例: 田中")
+            with fc4:
+                in_layers = st.selectbox("層数", layer_opts, index=layer_idx, help=layer_help)
+            with fc5:
+                in_category = st.selectbox("基板種別", cat_opts, index=cat_idx)
 
-        if submitted:
-            if not in_board_code.strip() or not in_operator.strip():
-                st.error("✖ 「基板型番」と「担当者名」を入力してください。")
-            else:
-                st.session_state["last_operator_name"] = in_operator.strip()
-                parent_jid = active_ctx["parent_job_id"] if active_ctx else ""
-                new_job_id = hm.save_job(
-                    board=cache_bundle["board_data"],
-                    results_by_category=cache_bundle["results_by_cat"],
-                    uploaded_files=files_snap,
-                    figs=cache_bundle["captured_figs"],
-                    board_code=in_board_code.strip(),
-                    revision=in_revision.strip() or "Rev.1",
-                    operator=in_operator.strip(),
-                    layer_count=in_layers,
-                    board_category=in_category,
-                    params=cache_bundle["run_params"],
-                    note=in_note.strip(),
-                    parent_job_id=parent_jid,
-                    initial_reviews=st.session_state.get("draft_reviews", {}),
-                )
-                st.session_state["saved_job_id"] = new_job_id
-                st.session_state.pop("recheck_context", None)
-                st.session_state.pop("draft_reviews", None)
-                st.session_state["_reset_base_selector"] = True
-                st.rerun()
+            in_note = st.text_input(
+                "検査メモ・変更点（任意）",
+                value=default_note,
+                placeholder="例: 初回DRC / CN1周辺のティアドロップ・Vカット離隔を修正",
+            )
+
+            submitted = st.form_submit_button(
+                "この内容でデータベースに保存・共有URLを発行",
+                type="primary",
+                use_container_width=True,
+            )
+
+            if submitted:
+                if not in_board_code.strip() or not in_operator.strip():
+                    st.error("✖ 「基板型番」と「担当者名」を入力してください。")
+                else:
+                    st.session_state["last_operator_name"] = in_operator.strip()
+                    parent_jid = active_ctx["parent_job_id"] if active_ctx else ""
+                    new_job_id = hm.save_job(
+                        board=cache_bundle["board_data"],
+                        results_by_category=cache_bundle["results_by_cat"],
+                        uploaded_files=files_snap,
+                        figs=cache_bundle["captured_figs"],
+                        board_code=in_board_code.strip(),
+                        revision=in_revision.strip() or "Rev.1",
+                        operator=in_operator.strip(),
+                        layer_count=in_layers,
+                        board_category=in_category,
+                        params=cache_bundle["run_params"],
+                        note=in_note.strip(),
+                        parent_job_id=parent_jid,
+                        initial_reviews=st.session_state.get("draft_reviews", {}),
+                    )
+                    st.session_state["saved_job_id"] = new_job_id
+                    st.session_state.pop("recheck_context", None)
+                    st.session_state.pop("draft_reviews", None)
+                    st.session_state["_reset_base_selector"] = True
+                    st.rerun()
+
+    st.markdown("---")
+    stats_info = _compute_overall_stats(cache_bundle["results_by_cat"])
+    st.subheader("カテゴリ別 検査結果サマリー")
+    st.dataframe(pd.DataFrame(stats_info["summary_rows"]), use_container_width=True, hide_index=True)
+
+    failed_rule_details = stats_info["failed_rule_details"]
+    if failed_rule_details:
+        with st.expander(f"🔴 NG（FAIL）となったルール一覧（{len(failed_rule_details)} ルール）", expanded=True):
+            st.dataframe(pd.DataFrame(failed_rule_details), use_container_width=True, hide_index=True)
 
 
 # =========================================================
@@ -547,10 +699,14 @@ def _render_result_confirmation_and_save_tab(cache_bundle: dict, show_top_kpi: b
 # =========================================================
 if st.session_state.get("trigger_new_run"):
     st.session_state["trigger_new_run"] = False
+    st.session_state["_has_asc_for_run"] = False
+    collapse_run_id = st.session_state.pop("_collapse_expander_run_id", None)
 
     if not slot_files["asc"]:
         st.warning("ASCファイルをアップロードしてください。")
     else:
+        if collapse_run_id:
+            _collapse_settings_expander_if_open(collapse_run_id)
         files_snap = snapshot_uploaded_files(slot_files)
         run_params = {
             "offset_x": offset_x,
@@ -659,63 +815,66 @@ if st.session_state.get("trigger_new_run"):
             "pattern": pattern_results,
         }
 
+        auto_layer_count, auto_layer_source = _detect_layer_count(
+            board_data, files_snap, pt_layers, recheck_ctx
+        )
+
         st.session_state["inspection_cache"] = {
             "board_data": board_data,
             "results_by_cat": results_by_cat,
             "captured_figs": captured_figs,
             "files_snapshot": files_snap,
             "run_params": run_params,
-            "detected_layer_count": detected_layer_count,
+            "detected_layer_count": auto_layer_count,
+            "detected_layer_source": auto_layer_source,
             "inherited_slots": set(inherited_slots),
         }
 
+        pending_toasts = []
         if parent_rev_ctx and draft_reviews:
             reappeared_cnt = sum(1 for v in draft_reviews.values() if v.get("reappeared_after_fix"))
             msg = f"🔄 {parent_rev_ctx['parent_rev']} からレビュー内容を {len(draft_reviews)} 件引き継ぎました"
             if reappeared_cnt > 0:
                 msg += f"（うち前回修正済の再検出: {reappeared_cnt} 件）"
-            st.toast(msg)
+            pending_toasts.append(msg)
+        pending_toasts.append("すべての検査が完了しました。「結果確認・保存」タブから保存できます。")
+        st.session_state["_pending_insp_toasts"] = pending_toasts
 
-        with tab_gerber:
-            display_gerber_viewer(board_data, files_snap)
-
-        with tab_confirm:
-            _render_result_confirmation_and_save_tab(st.session_state["inspection_cache"], show_top_kpi=True)
-
-        st.toast("すべての検査が完了しました。「結果確認・保存」タブから保存できます。")
+        # 全層の解析完了直後に、履歴側と統一された遅延タブ風切替UIへ即時切替
+        st.rerun()
 
 elif "inspection_cache" in st.session_state:
+    for _t_msg in st.session_state.pop("_pending_insp_toasts", []):
+        st.toast(_t_msg)
+
     cache = st.session_state["inspection_cache"]
     board_data = cache["board_data"]
     res_map = cache["results_by_cat"]
+    run_id = st.session_state.get("insp_run_id", "cur")
 
-    dynamic_labels = _build_dynamic_tab_labels(res_map)
-    (
-        tab_data,
-        tab_outline,
-        tab_placement,
-        tab_silk,
-        tab_mask,
-        tab_pattern,
-        tab_gerber,
-        tab_confirm,
-    ) = st.tabs(dynamic_labels)
+    tab_items = _build_dynamic_tab_items(res_map)
+    active_tab = render_tab_nav_bar(
+        tab_items,
+        state_key=f"insp_active_tab_{run_id}",
+        btn_prefix=f"insp_tab_{run_id}",
+        default_key="data",
+    )
 
-    with tab_data:
+    if active_tab == "data":
         display_extracted_data(board_data)
-    with tab_outline:
+    elif active_tab == "outline":
         display_outline_results(res_map["outline"], board_data)
-    with tab_placement:
+    elif active_tab == "placement":
         display_placement_results(res_map["placement"], board_data)
-    with tab_silk:
-        display_silk_results(res_map["silk"], board_data)
-    with tab_mask:
-        display_mask_results(res_map["mask"], board_data)
-    with tab_pattern:
-        display_pattern_results(res_map["pattern"], board_data)
-    with tab_gerber:
+    elif active_tab == "silk":
+        display_silk_results(res_map["silk"], board_data, lazy_tabs=True)
+    elif active_tab == "mask":
+        display_mask_results(res_map["mask"], board_data, lazy_tabs=True)
+    elif active_tab == "pattern":
+        display_pattern_results(res_map["pattern"], board_data, lazy_tabs=True)
+    elif active_tab == "gerber":
         display_gerber_viewer(board_data, cache["files_snapshot"])
-    with tab_confirm:
+    elif active_tab == "confirm":
         _render_result_confirmation_and_save_tab(cache, show_top_kpi=False)
 
 else:

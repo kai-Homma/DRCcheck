@@ -27,13 +27,16 @@ LAYER_COUNT_OPTIONS: List[int] = [1, 2, 4, 6, 8]
 DEFAULT_LAYER_COUNT: int = 2
 
 BOARD_CATEGORY_OPTIONS: List[str] = [
-    "制御系",
-    "電源系",
-    "通信・RF系",
-    "センサ・I/O系",
+    "制御",
+    "表示",
+    "IF",
+    "アナログ",
+    "LED",
+    "SW",
+    "メイン",
     "その他",
 ]
-DEFAULT_BOARD_CATEGORY: str = "制御系"
+DEFAULT_BOARD_CATEGORY: str = "制御"
 
 DEFAULT_OFFSET_X: float = -100.0
 DEFAULT_OFFSET_Y: float = -100.0
